@@ -2671,24 +2671,24 @@ impl State {
                 // stale-evicted views revived via `texture_slots_requeue`; fork PR #1264).
                 let sources = tables.and_then(|t| self.bake_sources(t, heap, host));
                 let mut sourced_done = [0u64; 4];
-                let mut sourced_skipped = false;
+                let sourced_skipped = false;
                 if let Some(s) = &sources
                     && source_mode == BakeMode::Upload
                     && (!s.queued.is_empty() || !s.unmade.is_empty())
                 {
-                    if crate::resource::room(gpu.video_memory()) {
-                        host.texture_slots_requeue(&s.unmade, frame);
-                        let wanted: Vec<u32> = s.queued.iter().chain(&s.unmade).copied().collect();
-                        PASS_SOURCES.set(Some(wanted));
-                        PASS_SOURCED.set([0; 4]);
-                        PASS_BUDGET.set(Some((left.max(500), source_limit, true)));
-                        let _ = self.heap_textures(bake_list, heap, host, Some(&mut sync));
-                        PASS_BUDGET.set(None);
-                        PASS_SOURCES.set(None);
-                        sourced_done = PASS_SOURCED.get();
-                    } else {
-                        sourced_skipped = true;
-                    }
+                    // Skin-bake draws run once per ped and permanently bake their
+                    // source textures into the character's head/body atlas: never
+                    // skip them for the soft VRAM room line (hard OOM/commit gates
+                    // inside `heap_textures` and `source_limit` still bound them).
+                    host.texture_slots_requeue(&s.unmade, frame);
+                    let wanted: Vec<u32> = s.queued.iter().chain(&s.unmade).copied().collect();
+                    PASS_SOURCES.set(Some(wanted));
+                    PASS_SOURCED.set([0; 4]);
+                    PASS_BUDGET.set(Some((left.max(500), source_limit, true)));
+                    let _ = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    PASS_BUDGET.set(None);
+                    PASS_SOURCES.set(None);
+                    sourced_done = PASS_SOURCED.get();
                 }
                 let run_pass = left > 0
                     && (first
@@ -2904,9 +2904,9 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
         let sources = PASS_SOURCES.take();
         let only = sources.is_some();
+        let mut room = only || crate::resource::room(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3411,7 +3411,7 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if !only && room && since_asked >= 32 << 20 {
                 since_asked = 0;
                 room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
             }

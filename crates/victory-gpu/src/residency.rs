@@ -96,14 +96,23 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    // On Windows 11 with 32 GiB RAM, standby file caching routinely keeps
-    // `ullAvailPhys` around 2-3 GiB while `ullAvailPageFile` has 15+ GiB free.
-    // Guard against real OOM via commit (4/6 GiB) and only trigger physical
-    // pressure once free physical drops below 1.5/2.5 GiB.
+    // On Windows 11 with 32 GiB RAM, standby file caching + WDDM paging routinely
+    // keeps `ullAvailPhys` around 1.0-1.5 GiB while `ullAvailPageFile` still has
+    // 12-17 GiB of free commit. Guard against real OOM via commit (4/6 GiB) and
+    // only trip physical pressure when physical is critically low AND commit is
+    // tightening too, so normal standby caching never locks pools into thrashing.
     if was {
-        physical < 2560 * MIB || commit < 6 * GIB
+        commit < 6 * GIB || (physical < 1024 * MIB && commit < 10 * GIB)
     } else {
-        physical <= 1536 * MIB || commit <= 4 * GIB
+        commit <= 4 * GIB || (physical <= 512 * MIB && commit <= 8 * GIB)
+    }
+}
+
+fn effective_headroom(physical: u64, commit: u64) -> u64 {
+    if commit >= 8 * GIB && physical >= 512 * MIB {
+        commit
+    } else {
+        physical.min(commit)
     }
 }
 
@@ -111,7 +120,7 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    HEADROOM.store(effective_headroom(physical, commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -183,13 +192,20 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
+        // Low commit always enters pressure; Windows standby-cache low physical
+        // with plentiful commit (> 8 GiB) does not.
         assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 1536 * MIB, 16 * GIB));
-        assert!(!next_pressure(false, 2560 * MIB, 16 * GIB));
-        assert!(next_pressure(true, 2 * GIB, 7 * GIB));
+        assert!(!next_pressure(false, 1333 * MIB, 12 * GIB));
+        assert!(next_pressure(false, 512 * MIB, 8 * GIB));
+        assert!(!next_pressure(false, 512 * MIB, 12 * GIB));
+        assert!(next_pressure(true, 768 * MIB, 7 * GIB));
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 2560 * MIB, 6 * GIB));
+        assert!(!next_pressure(true, 1024 * MIB, 6 * GIB));
+        assert!(!next_pressure(true, 768 * MIB, 10 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert_eq!(effective_headroom(1333 * MIB, 12 * GIB), 12 * GIB);
+        assert_eq!(effective_headroom(1333 * MIB, 6 * GIB), 1333 * MIB);
+        assert_eq!(effective_headroom(256 * MIB, 12 * GIB), 256 * MIB);
     }
 
     #[test]
