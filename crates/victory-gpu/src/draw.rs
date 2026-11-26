@@ -415,6 +415,41 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 /// GB a frame in 31 submissions, 0.49 s of snapshots and 0.28 s of
 /// comparing (run 28). On by default; `VICTORY_WRITE_SKIP=0` declares
 /// every such range, as before.
+/// Whether the stages of one draw share dynamic descriptor tables they both
+/// need made afresh (`VICTORY_TABLE_STAGES=0` disables; on by default, fork
+/// PR `5d659e0c` — cuts duplicate VS/MS+PS dynamic table slots by ~24%).
+fn table_stages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_STAGES").is_none_or(|v| v != "0"))
+}
+
+/// Per root table shared across stages of `p`: `(slot, max_n_with_cbv, max_n_all)`.
+/// Excludes slots where any stage uses 16-bit half-view overrides (`#927`).
+fn stage_spans(p: &HostPipeline) -> Vec<(u8, u32, u32)> {
+    let mut spans: Vec<(u8, u32, u32, bool)> = Vec::new();
+    for stage in &p.stages {
+        let t = stage.translated();
+        for g in &t.tables.groups {
+            let n = g.max_dword / 8 + 1;
+            let with = if g.has_cbv { n } else { 0 };
+            let half = !g.half_dwords.is_empty();
+            match spans.iter_mut().find(|s| s.0 == g.slot) {
+                Some(s) => {
+                    s.1 = s.1.max(with);
+                    s.2 = s.2.max(n);
+                    s.3 |= half;
+                }
+                None => spans.push((g.slot, with, n, half)),
+            }
+        }
+    }
+    spans
+        .into_iter()
+        .filter(|s| !s.3)
+        .map(|(slot, with, all, _)| (slot, with, all))
+        .collect()
+}
+
 fn write_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
@@ -1785,13 +1820,19 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let spans = if table_stages() && p.stages.len() > 1 {
+            stage_spans(p)
+        } else {
+            Vec::new()
+        };
+        let mut staged: Vec<(u64, u32)> = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables_with_spans(list, &t.tables, compute, &spans, &mut staged);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -3981,6 +4022,17 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        self.tables_with_spans(list, plan, compute, &[], &mut Vec::new())
+    }
+
+    fn tables_with_spans(
+        &mut self,
+        list: &HostList,
+        plan: &TablePlan,
+        compute: bool,
+        spans: &[(u8, u32, u32)],
+        staged: &mut Vec<(u64, u32)>,
+    ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4061,7 +4113,16 @@ impl State {
             selected.extend(group.half_dwords.iter().map(|&at| at / 8));
             selected.sort_unstable();
             selected.dedup();
-            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let mut n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            if group.half_dwords.is_empty()
+                && selected.is_empty()
+                && let Some(&(_, with_constants, all)) = spans.iter().find(|s| s.0 == slot)
+            {
+                let past = heap
+                    .index(table)
+                    .is_some_and(|at| u64::from(at) + u64::from(all) > u64::from(host.count()));
+                n = n.max(if past { all } else { with_constants });
+            }
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
                 || last.and_then(|handle| heap.index(handle)).is_none()
@@ -4101,10 +4162,21 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let staged_title = staged
+                    .contains(&(table, n))
+                    .then(|| heap.index(table).filter(|at| at + n <= host.count()))
+                    .flatten();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
+                        if let Some(title) = staged_title
+                            && crate::descriptor::host::is_texture_view(&view)
+                        {
+                            let k = u.table_offset_dwords / 8;
+                            host.texture_slot_tabled(title + k, true);
+                            host.mirror(title + k, handle, true);
+                        }
                     }
                 }
                 for k in selected {
@@ -4145,6 +4217,9 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            if !spans.is_empty() {
+                staged.push((table, n));
+            }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of

@@ -1005,6 +1005,19 @@ impl Flights {
 /// read, could undo that write. (The merge of a waited-for submission
 /// stores every byte of a differing stretch back into the copy.)
 fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if now.len() >= 32
+        && now.len() == held.len()
+        && now.len() == title.len()
+        && std::arch::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: CPU supports AVX2 and all three slices have identical length.
+        return unsafe { merge_piece_avx2(now, held, title) };
+    }
+    merge_piece_scalar(now, held, title)
+}
+
+fn merge_piece_scalar(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     let mut differs = 0u8;
     for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
         let wrote = if *n != *h { 0xffu8 } else { 0 };
@@ -1014,6 +1027,47 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
         *h = (*h & !wrote) | (*n & wrote);
     }
     differs != 0
+}
+
+/// AVX2 256-bit [`merge_piece`]: skips unchanged 32-byte blocks (`now == held`)
+/// with zero `title` loads or memory stores, then blends GPU-written bytes in
+/// 32-byte chunks.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported and `now.len() == held.len() == title.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_piece_avx2(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use std::arch::x86_64::*;
+    let len = now.len();
+    let mut i = 0usize;
+    let mut differs = false;
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len` and all three slices have length `len`.
+        unsafe {
+            let vn = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let vh = _mm256_loadu_si256(held.as_ptr().add(i).cast());
+            let eq = _mm256_cmpeq_epi8(vn, vh);
+            if _mm256_movemask_epi8(eq) != -1i32 {
+                let vt = _mm256_loadu_si256(title.as_ptr().add(i).cast());
+                // Where `eq == 0xFF` (`now == held`), keep `vt`; else take `vn`.
+                let merged = _mm256_blendv_epi8(vn, vt, eq);
+                if !differs {
+                    let same_t = _mm256_cmpeq_epi8(merged, vt);
+                    if _mm256_movemask_epi8(same_t) != -1i32 {
+                        differs = true;
+                    }
+                }
+                _mm256_storeu_si256(title.as_mut_ptr().add(i).cast(), merged);
+                _mm256_storeu_si256(held.as_mut_ptr().add(i).cast(), vn);
+            }
+        }
+        i += 32;
+    }
+    if i < len {
+        differs |= merge_piece_scalar(&now[i..], &mut held[i..], &mut title[i..]);
+    }
+    differs
 }
 
 /// `[from, to)` without the ranges of `skip`, in order.
@@ -1490,7 +1544,7 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(4, 8)
 }
 
 fn workers() -> &'static Workers {
@@ -1980,6 +2034,15 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: CPU supports AVX2.
+        return unsafe { changed_runs_avx2(now, was) };
+    }
+    changed_runs_scalar(now, was)
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -2003,6 +2066,64 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// AVX2 256-bit [`changed_runs`]: compares 32 bytes per instruction via
+/// `_mm256_cmpeq_epi8` + `_mm256_movemask_epi8` and extracts maximal differing
+/// byte runs bit-for-bit identical to [`changed_runs_scalar`].
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len().min(was.len());
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, l)) if *a + *l == from => *l += len,
+        _ => runs.push((from, len)),
+    };
+    let mut i = 0usize;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n <= now.len()` and `<= was.len()`.
+        let diff_mask = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let b = _mm256_loadu_si256(was.as_ptr().add(i).cast());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32)
+        };
+        if diff_mask != 0 {
+            if diff_mask == u32::MAX {
+                push(i, 32);
+            } else {
+                let mut m = diff_mask;
+                while m != 0 {
+                    let first = m.trailing_zeros();
+                    let count = (m >> first).trailing_ones();
+                    push(i + first as usize, count as usize);
+                    if first + count >= 32 {
+                        break;
+                    }
+                    m &= u32::MAX << (first + count);
+                }
+            }
+        }
+        i += 32;
+    }
+    while i < n {
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        push(first, i - first);
     }
     runs
 }
@@ -2215,7 +2336,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    let mut runs = word_runs(at, title, merged);
     if runs.len() > 64 {
         runs = dword_runs(at, title, merged, 32);
         PUT[3].fetch_add(1, Ordering::Relaxed);
@@ -2472,6 +2593,40 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn avx2_merge_piece_and_changed_runs_match_scalar() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+        for &len in &[0usize, 1, 7, 31, 32, 33, 63, 64, 95, 96, 137, 513, 4096] {
+            let mut held_a = vec![0u8; len];
+            let mut title_a = vec![0u8; len];
+            let mut now = vec![0u8; len];
+            for i in 0..len {
+                let b = next();
+                held_a[i] = b;
+                title_a[i] = if i % 11 == 0 { b ^ 0x55 } else { b };
+                now[i] = if i % 29 == 0 || (len > 90 && (60..75).contains(&i)) {
+                    b.wrapping_add(3)
+                } else {
+                    b
+                };
+            }
+            let mut held_b = held_a.clone();
+            let mut title_b = title_a.clone();
+            let da = super::merge_piece(&now, &mut held_a, &mut title_a);
+            let db = super::merge_piece_scalar(&now, &mut held_b, &mut title_b);
+            assert_eq!((da, &held_a, &title_a), (db, &held_b, &title_b), "merge_piece len={len}");
+            assert_eq!(
+                super::changed_runs(&now, &title_a),
+                super::changed_runs_scalar(&now, &title_a),
+                "changed_runs len={len}"
+            );
+        }
     }
 }
 
@@ -4047,7 +4202,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -5354,8 +5509,8 @@ struct ExactPool {
 unsafe impl Send for ExactPool {}
 
 impl ExactPool {
-    const MAX_BYTES: u64 = 96 << 20;
-    const MAX_PER_BUCKET: usize = 256;
+    const MAX_BYTES: u64 = 128 << 20;
+    const MAX_PER_BUCKET: usize = 2048;
 
     fn push(&mut self, cap: u64, buffer: ID3D12Resource, data: usize, gpu: u64) {
         if cap == 0 || self.bytes.saturating_add(cap) > Self::MAX_BYTES {
@@ -5420,7 +5575,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    const LATELY: u64 = 256;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {

@@ -96,10 +96,14 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    // On Windows 11 with 32 GiB RAM, standby file caching routinely keeps
+    // `ullAvailPhys` around 2-3 GiB while `ullAvailPageFile` has 15+ GiB free.
+    // Guard against real OOM via commit (4/6 GiB) and only trigger physical
+    // pressure once free physical drops below 1.5/2.5 GiB.
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 2560 * MIB || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 1536 * MIB || commit <= 4 * GIB
     }
 }
 
@@ -180,10 +184,11 @@ mod tests {
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
         assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
+        assert!(next_pressure(false, 1536 * MIB, 16 * GIB));
+        assert!(!next_pressure(false, 2560 * MIB, 16 * GIB));
+        assert!(next_pressure(true, 2 * GIB, 7 * GIB));
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
+        assert!(!next_pressure(true, 2560 * MIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
     }
 
