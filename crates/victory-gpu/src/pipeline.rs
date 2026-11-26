@@ -791,6 +791,12 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+/// Shader/pipeline compilation queue progress `(waiting, peak)` for the HUD.
+#[cfg(windows)]
+pub(crate) fn compile_progress() -> (u64, u64) {
+    make::progress()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, feature = "diagnostics"))]

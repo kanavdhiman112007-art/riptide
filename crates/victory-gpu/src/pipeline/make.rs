@@ -218,6 +218,11 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Queue progress `(waiting, peak)` for the HUD.
+pub(crate) fn progress() -> (u64, u64) {
+    (WAITING.load(Ordering::Relaxed), PEAK.load(Ordering::Relaxed))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {

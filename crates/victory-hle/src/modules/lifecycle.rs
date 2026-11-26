@@ -8,13 +8,19 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR, w};
 
@@ -96,6 +102,20 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+/// The stand-in window shown for a title window (a property of the title's).
+const STAND_IN: PCWSTR = w!("victory.standin");
+
+// The window the player sees is never the title's. A title makes its window
+// on one of its own threads and reads its messages only when that thread
+// gets round to it, which in a slow frame or a load is seconds apart; the
+// system then shows the busy cursor over the window, and a click turns it
+// into a "Not responding" ghost. So a top-level title window is made
+// message-only (never shown), and a stand-in with the title's text, style
+// and (fitted) size is shown in its place, owned by a thread of ours that
+// does nothing but read its messages. The title loses nothing: its input
+// comes from GameInput (polled, not window messages), and frames are
+// presented to the visible window of the process, the stand-in.
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,14 +130,29 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let top = parent.is_null();
+    // SAFETY: the title's own arguments, forwarded (a top-level window
+    // made message-only).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            name,
+            style,
+            x,
+            y,
+            width,
+            height,
+            if top { wm::HWND_MESSAGE } else { parent },
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
+    if top {
+        stand_in(hwnd, ex_style, style, x, y, width, height);
+    }
     hwnd
 }
 
@@ -136,14 +171,29 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let top = parent.is_null();
+    // SAFETY: the title's own arguments, forwarded (a top-level window
+    // made message-only).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style,
+            class,
+            name,
+            style,
+            x,
+            y,
+            width,
+            height,
+            if top { wm::HWND_MESSAGE } else { parent },
+            menu,
+            instance,
+            param,
         )
     };
     hook(hwnd);
+    if top {
+        stand_in(hwnd, ex_style, style, x, y, width, height);
+    }
     hwnd
 }
 
@@ -226,6 +276,397 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Whether a top-level title stand-in starts in borderless fullscreen.
+/// On by default (unless `VICTORY_FULLSCREEN=0`/`off`/`false`, or
+/// `VICTORY_WINDOW_MAX` is set without `VICTORY_FULLSCREEN`).
+fn fullscreen_on_boot() -> bool {
+    static FULLSCREEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULLSCREEN.get_or_init(|| {
+        let value = std::env::var("VICTORY_FULLSCREEN").ok();
+        parse_fullscreen(value.as_deref(), window_limit().is_some())
+    })
+}
+
+fn parse_fullscreen(value: Option<&str>, has_window_limit: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        Some(v) if !v.is_empty() => true,
+        _ => !has_window_limit,
+    }
+}
+
+/// Window frame chrome stripped in borderless fullscreen.
+const FULLSCREEN_STRIP_STYLE: u32 = wm::WS_CAPTION
+    | wm::WS_THICKFRAME
+    | wm::WS_MINIMIZEBOX
+    | wm::WS_MAXIMIZEBOX
+    | wm::WS_SYSMENU;
+
+const FULLSCREEN_STRIP_EX_STYLE: u32 =
+    wm::WS_EX_DLGMODALFRAME | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE | wm::WS_EX_WINDOWEDGE;
+
+/// Saved windowed placement for live `F11` / `Alt+Enter` fullscreen toggling.
+#[derive(Clone, Copy)]
+struct StandInState {
+    fullscreen: bool,
+    windowed_style: u32,
+    windowed_ex_style: u32,
+    windowed_rect: RECT,
+}
+
+static STAND_IN_STATES: Mutex<Option<HashMap<usize, StandInState>>> = Mutex::new(None);
+
+fn monitor_rect(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: plain GDI monitor queries; `info.cbSize` is initialized.
+    unsafe {
+        let monitor = if hwnd.is_null() {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return None;
+        }
+        Some(info.rcMonitor)
+    }
+}
+
+fn fallback_windowed_rect((x, y, width, height): (i32, i32, i32, i32)) -> RECT {
+    if width > 0 && height > 0 && x != wm::CW_USEDEFAULT && y != wm::CW_USEDEFAULT {
+        return RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        };
+    }
+    let mut area = RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    };
+    // SAFETY: `area` receives the primary monitor's work area.
+    unsafe {
+        wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0);
+    }
+    let aw = (area.right - area.left).max(640);
+    let ah = (area.bottom - area.top).max(360);
+    let (w, h) = if width > 0 && height > 0 {
+        fit_into(&area, width, height)
+    } else {
+        (aw * 4 / 5, ah * 4 / 5)
+    };
+    let left = area.left + (aw - w) / 2;
+    let top = area.top + (ah - h) / 2;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+fn toggle_fullscreen(hwnd: HWND) {
+    let action = {
+        let mut guard = STAND_IN_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        let state = map.entry(hwnd as usize).or_insert_with(|| {
+            // SAFETY: querying our own stand-in window on its thread.
+            let (style, ex_style, rect) = unsafe {
+                let mut r = RECT::default();
+                wm::GetWindowRect(hwnd, &mut r);
+                (
+                    wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32,
+                    wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32,
+                    r,
+                )
+            };
+            StandInState {
+                fullscreen: false,
+                windowed_style: if style & wm::WS_CAPTION != 0 {
+                    style
+                } else {
+                    (style & !wm::WS_POPUP) | wm::WS_OVERLAPPEDWINDOW
+                },
+                windowed_ex_style: ex_style,
+                windowed_rect: rect,
+            }
+        });
+        if state.fullscreen {
+            state.fullscreen = false;
+            Some((
+                false,
+                state.windowed_style | wm::WS_VISIBLE,
+                state.windowed_ex_style,
+                state.windowed_rect,
+            ))
+        } else {
+            // SAFETY: querying our own stand-in window on its thread.
+            unsafe {
+                if wm::IsIconic(hwnd) == 0 {
+                    let mut r = RECT::default();
+                    if wm::GetWindowRect(hwnd, &mut r) != 0 {
+                        state.windowed_rect = r;
+                    }
+                    let cur_style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+                    let cur_ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+                    state.windowed_style = if cur_style & wm::WS_CAPTION != 0 {
+                        cur_style
+                    } else {
+                        (cur_style & !wm::WS_POPUP) | wm::WS_OVERLAPPEDWINDOW
+                    };
+                    state.windowed_ex_style = cur_ex;
+                }
+            }
+            let Some(mon) = monitor_rect(hwnd) else {
+                return;
+            };
+            state.fullscreen = true;
+            let fs_style = (state.windowed_style & !FULLSCREEN_STRIP_STYLE)
+                | wm::WS_POPUP
+                | wm::WS_VISIBLE;
+            let fs_ex = state.windowed_ex_style & !FULLSCREEN_STRIP_EX_STYLE;
+            Some((true, fs_style, fs_ex, mon))
+        }
+    };
+    let Some((entering, style, ex_style, rect)) = action else {
+        return;
+    };
+    // SAFETY: our own stand-in window on its own UI thread, outside any lock.
+    unsafe {
+        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, style as i32);
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ex_style as i32);
+        wm::SetWindowPos(
+            hwnd,
+            if entering { wm::HWND_TOP } else { wm::HWND_NOTOPMOST },
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+    }
+    tracing::info!(
+        fullscreen = entering,
+        width = rect.right - rect.left,
+        height = rect.bottom - rect.top,
+        "toggled window fullscreen mode"
+    );
+}
+
+/// Shows a stand-in for the top-level title window `title` (see
+/// [`STAND_IN`]); `ShowWindow` on `title` then shows or hides the stand-in.
+fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, height: i32) {
+    if title.is_null() {
+        return;
+    }
+    let (x, y, width, height) = fit(std::ptr::null_mut(), x, y, width, height);
+    let mut text = vec![0u16; 512];
+    // SAFETY: a window this thread just created; the buffer holds 512
+    // characters. Its icon, if its class has one.
+    let (icon, text) = unsafe {
+        let n = wm::GetWindowTextW(title, text.as_mut_ptr(), text.len() as i32);
+        text.truncate(n.max(0) as usize);
+        text.push(0);
+        (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("victory-window".into())
+        .spawn(move || {
+            let window = make_stand_in(&text, ex_style, style, (x, y, width, height), icon);
+            let _ = sender.send(window as usize);
+            if !window.is_null() {
+                pump();
+            }
+        });
+    let window = match spawned {
+        Ok(_) => receiver.recv().unwrap_or(0) as HWND,
+        Err(_) => std::ptr::null_mut(),
+    };
+    if window.is_null() {
+        tracing::warn!("no stand-in window; the title's own window is not shown");
+        return;
+    }
+    // SAFETY: the title's window, on the thread that made it.
+    unsafe { wm::SetPropW(title, STAND_IN, window) };
+}
+
+/// The stand-in window for `stand_in`, on the calling thread.
+fn make_stand_in(
+    text: &[u16],
+    ex_style: u32,
+    style: u32,
+    (x, y, width, height): (i32, i32, i32, i32),
+    icon: usize,
+) -> HWND {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    const CLASS: PCWSTR = w!("VIctory.title");
+    let windowed_rect = fallback_windowed_rect((x, y, width, height));
+    let windowed_style = if style & wm::WS_CAPTION != 0 {
+        style
+    } else {
+        (style & !wm::WS_POPUP) | wm::WS_OVERLAPPEDWINDOW
+    };
+    let boot_fullscreen = fullscreen_on_boot().then(|| monitor_rect(std::ptr::null_mut())).flatten();
+    let (create_ex, create_style, (cx, cy, cw, ch), is_fullscreen) = match boot_fullscreen {
+        Some(mon) => {
+            tracing::info!(
+                width = mon.right - mon.left,
+                height = mon.bottom - mon.top,
+                "starting stand-in window in borderless fullscreen (F11 or Alt+Enter toggles)"
+            );
+            (
+                ex_style & !FULLSCREEN_STRIP_EX_STYLE,
+                (style & !FULLSCREEN_STRIP_STYLE) | wm::WS_POPUP,
+                (mon.left, mon.top, mon.right - mon.left, mon.bottom - mon.top),
+                true,
+            )
+        }
+        None => (ex_style, style, (x, y, width, height), false),
+    };
+    // SAFETY: registers our class (again is harmless) and creates a window
+    // of it; `text` is NUL-terminated.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let class = wm::WNDCLASSEXW {
+            cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(stand_in_proc),
+            hInstance: instance,
+            hCursor: wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW),
+            lpszClassName: CLASS,
+            ..std::mem::zeroed()
+        };
+        wm::RegisterClassExW(&class);
+        let window = wm::CreateWindowExW(
+            create_ex,
+            CLASS,
+            text.as_ptr(),
+            create_style,
+            cx,
+            cy,
+            cw,
+            ch,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if !window.is_null() {
+            STAND_IN_STATES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(
+                    window as usize,
+                    StandInState {
+                        fullscreen: is_fullscreen,
+                        windowed_style,
+                        windowed_ex_style: ex_style,
+                        windowed_rect,
+                    },
+                );
+            if icon != 0 {
+                for kind in [wm::ICON_BIG, wm::ICON_SMALL] {
+                    wm::SendMessageW(window, wm::WM_SETICON, kind as usize, icon as isize);
+                }
+            }
+        }
+        window
+    }
+}
+
+/// Destroys a stand-in (posted when the title's window goes).
+const DESTROY_STAND_IN: u32 = wm::WM_APP + 0x7649;
+
+extern "system" fn stand_in_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        // A user close (close button, Alt+F4, window or taskbar menu).
+        wm::WM_CLOSE => {
+            end_title("window closed", Box::new(|| {}));
+            return 0;
+        }
+        // F11 or Alt+Enter toggles borderless fullscreen on the stand-in window.
+        wm::WM_KEYDOWN if wparam == usize::from(VK_F11) && (lparam & (1 << 30)) == 0 => {
+            toggle_fullscreen(hwnd);
+            return 0;
+        }
+        wm::WM_SYSKEYDOWN
+            if wparam == usize::from(VK_RETURN)
+                && (lparam & (1 << 29)) != 0
+                && (lparam & (1 << 30)) == 0 =>
+        {
+            toggle_fullscreen(hwnd);
+            return 0;
+        }
+        // Suppress the default Windows chime on Alt+Enter.
+        wm::WM_SYSCHAR if wparam == usize::from(VK_RETURN) => return 0,
+        // No window menu from the keyboard (see `window_proc`): here it
+        // would stop only this thread, but it takes keys the title wants.
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
+        DESTROY_STAND_IN => {
+            // SAFETY: our window, on its thread.
+            unsafe { wm::DestroyWindow(hwnd) };
+            return 0;
+        }
+        // SAFETY: ends `pump`, the loop of this window's thread.
+        wm::WM_DESTROY => {
+            if let Some(map) = STAND_IN_STATES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                map.remove(&(hwnd as usize));
+            }
+            unsafe { wm::PostQuitMessage(0) };
+        }
+        _ => {}
+    }
+    // SAFETY: the default handling for our window.
+    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// The message loop of a stand-in's thread, until its window is destroyed.
+fn pump() {
+    // SAFETY: the standard message loop of this thread's window.
+    unsafe {
+        let mut message: wm::MSG = std::mem::zeroed();
+        while wm::GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+            wm::TranslateMessage(&message);
+            wm::DispatchMessageW(&message);
+        }
+    }
+}
+
+/// The stand-in shown for `hwnd`, or null.
+fn stand_in_of(hwnd: HWND) -> HWND {
+    // SAFETY: a plain query; another window gives null.
+    unsafe { wm::GetPropW(hwnd, STAND_IN) }
+}
+
+/// A title shows its window: shows the stand-in instead. Returns whether it
+/// was visible before, as `ShowWindow` does.
+pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
+    let window = stand_in_of(hwnd);
+    let target = if window.is_null() { hwnd } else { window };
+    // SAFETY: the title's window, or our stand-in for it, whose thread
+    // always reads its messages, so this never waits long.
+    unsafe { wm::ShowWindow(target, command) }
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -264,11 +705,30 @@ extern "system" fn window_proc(
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
+        let window = stand_in_of(hwnd);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            if !window.is_null() {
+                wm::RemovePropW(hwnd, STAND_IN);
+                wm::PostMessageW(window, DESTROY_STAND_IN, 0, 0);
+            }
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+        let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
+        // The stand-in shows the title's text. Its thread never waits for
+        // the title's, so this cannot deadlock.
+        if message == wm::WM_SETTEXT && !window.is_null() {
+            wm::SendMessageTimeoutW(
+                window,
+                wm::WM_SETTEXT,
+                0,
+                lparam,
+                wm::SMTO_ABORTIFHUNG,
+                1000,
+                std::ptr::null_mut(),
+            );
+        }
+        result
     }
 }
 
@@ -312,7 +772,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 
 /// Runs the constrained-change routines (constrained), then the suspend
 /// routines (quiesced), as the console does when it suspends a title.
-/// Grand Theft Auto VI's suspend routine waits for a state that only its
+/// The title's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {
@@ -398,6 +858,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(ShowWindow),
         ],
     }
 }
@@ -532,6 +993,20 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_defaults_on_unless_disabled_or_window_limited() {
+        assert!(parse_fullscreen(None, false));
+        assert!(!parse_fullscreen(None, true));
+        for on in ["1", "true", "TRUE", "on", " yes "] {
+            assert!(parse_fullscreen(Some(on), false), "{on}");
+            assert!(parse_fullscreen(Some(on), true), "{on}");
+        }
+        for off in ["0", "false", "FALSE", "off", " OFF "] {
+            assert!(!parse_fullscreen(Some(off), false), "{off}");
+            assert!(!parse_fullscreen(Some(off), true), "{off}");
+        }
+    }
+
+    #[test]
     fn hooked_windows_still_reach_the_title_procedure() {
         let null = std::ptr::null_mut();
         let hwnd = CreateWindowExW(
@@ -556,6 +1031,113 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Whether `hwnd`'s thread answers a message within `ms`.
+    fn answers(hwnd: HWND, ms: u32) -> bool {
+        let mut result = 0;
+        // SAFETY: a plain message with a timeout.
+        unsafe {
+            wm::SendMessageTimeoutW(hwnd, wm::WM_NULL, 0, 0, wm::SMTO_NORMAL, ms, &mut result) != 0
+        }
+    }
+
+    fn thread_of(hwnd: HWND) -> u32 {
+        // SAFETY: a plain query.
+        unsafe { wm::GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) }
+    }
+
+    #[test]
+    fn a_title_window_is_shown_through_a_stand_in_that_always_answers() {
+        // A "title thread" makes its window and then stops reading messages
+        // for a while, as a title does in a slow frame or a load.
+        let (made, window) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel::<()>();
+        let title = std::thread::spawn(move || {
+            let null = std::ptr::null_mut();
+            let hwnd = CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("stand-in"),
+                0,
+                0,
+                0,
+                10,
+                10,
+                null,
+                null,
+                null,
+                std::ptr::null(),
+            );
+            made.send(hwnd as usize).unwrap();
+            let _ = finish.recv();
+            // SAFETY: this thread's window.
+            unsafe { wm::DestroyWindow(hwnd) };
+        });
+        let hwnd = window.recv().unwrap() as HWND;
+        assert!(!hwnd.is_null());
+        let stand_in = stand_in_of(hwnd);
+        assert!(!stand_in.is_null());
+        // SAFETY: plain queries of the two windows.
+        unsafe {
+            // The title's window is message-only: it can never be shown.
+            assert_ne!(wm::GetAncestor(hwnd, wm::GA_PARENT), wm::GetDesktopWindow());
+            assert_eq!(
+                wm::GetAncestor(stand_in, wm::GA_PARENT),
+                wm::GetDesktopWindow()
+            );
+            assert_eq!(wm::IsWindowVisible(hwnd), 0);
+            let mut text = [0u16; 16];
+            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), 16);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "stand-in");
+        }
+        assert_ne!(thread_of(stand_in), thread_of(hwnd));
+        assert!(!answers(hwnd, 200), "the title's thread is not reading");
+        assert!(answers(stand_in, 1000), "the stand-in's thread always is");
+        done.send(()).unwrap();
+        title.join().unwrap();
+        // The stand-in goes with the title's window.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            // SAFETY: a plain query; a destroyed handle gives false.
+            unsafe { wm::IsWindow(stand_in) == 0 }
+        });
+        assert!(gone);
+    }
+
+    #[test]
+    fn showing_a_title_window_shows_its_stand_in() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("show"),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            10,
+            10,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        let stand_in = stand_in_of(hwnd);
+        assert!(!stand_in.is_null());
+        // SAFETY: our windows. Minimised and not activated, so the test
+        // takes no focus from anything.
+        unsafe {
+            assert_eq!(ShowWindow(hwnd, wm::SW_SHOWMINNOACTIVE), 0);
+            assert_ne!(wm::IsWindowVisible(stand_in), 0);
+            assert_ne!(wm::IsIconic(stand_in), 0);
+            assert_eq!(wm::IsWindowVisible(hwnd), 0);
+            // The title's text follows it to the stand-in.
+            wm::SetWindowTextW(hwnd, w!("renamed"));
+            let mut text = [0u16; 16];
+            let n = wm::GetWindowTextW(stand_in, text.as_mut_ptr(), 16);
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "renamed");
             wm::DestroyWindow(hwnd);
         }
     }
