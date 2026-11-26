@@ -30,6 +30,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// The console thread index of a thread of a group (`wave_base`,
+/// `console_thread`), a child module so it shares the emitter's state.
+#[path = "console_threads.rs"]
+mod console_threads;
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -372,7 +376,9 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     /// A program with console lanes in a group of several host waves (not `halves`): the LDS
-    /// dword of `wave_base`'s counter (fxceless PR #1261 / #1243).
+    /// dword of `wave_base`'s counter. A host need not give a host wave a wave-aligned run of
+    /// flat thread ids (NVIDIA and RDNA in 32-lane waves fill 2-D groups from 16 x 2 tiles), so
+    /// the waves take their console threads from a counter as with `halves` (fork issue #1243).
     ticket: Option<u32>,
     wave_base: Option<V>,
     /// With `wave_base`: this thread's place among the active lanes of its host wave.
@@ -1422,64 +1428,8 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
-/// Whether programs with console lanes in groups of several host waves take
-/// their console threads from a group counter (`ticket`, fxceless #1261/#1243).
-/// `VICTORY_THREAD_TICKET=0` restores the old flat-id rounding.
-fn ticket_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0"))
-}
-
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
-}
-
-<<<<<<< HEAD
-=======
-/// The scalar instruction defining an SSA value in this block and its operands.
-fn scalar_def<'a, const N: usize>(
-    block: &'a Block,
-    value: Value,
-    op: &str,
-) -> Option<(&'a Inst, [Operand; N])> {
-    let inst = block
-        .insts
-        .iter()
-        .find(|i| i.writes.iter().any(|w| w.1 == value))?;
-    let Fields::Sop { src, .. } = &inst.fields else {
-        return None;
-    };
-    (inst.name() == op).then_some((inst, src.as_slice().try_into().ok()?))
-}
-
-fn sgpr_operand(inst: &Inst, operand: Operand) -> Option<Value> {
-    match operand {
-        Operand::Scalar {
-            code: code @ 0..=101,
-            dwords: 1,
-        } => inst.read(Reg::S(code)),
-        _ => None,
-    }
-}
-
-fn scalar_constant(operand: Operand) -> Option<u32> {
-    match operand {
-        Operand::Const(code) => crate::resource::inline(code),
-        Operand::Literal(value) => Some(value),
-        _ => None,
-    }
-}
-
-/// The dwords an `s_load_dword*` reads.
-fn smem_dwords(name: &str) -> Option<u32> {
-    match name.strip_prefix("s_load_dword")? {
-        "" => Some(1),
-        "x2" => Some(2),
-        "x4" => Some(4),
-        "x8" => Some(8),
-        "x16" => Some(16),
-        _ => None,
-    }
 }
 
 /// Where a program's constant table starts in its code: where its
@@ -1498,8 +1448,6 @@ fn code_table_start(p: &crate::ir::Program, addresses: &[&crate::resource::Addre
     let fixed_below = addresses.iter().any(|a| a.dynamic.is_none() && a.offset < code_end);
     if fixed_below { lowest } else { lowest.max(code_end & !3) }
 }
-
->>>>>>> e04c0781 (Shaders: a program's constant table starts after its instructions (GBs of NVIDIA video memory) (#2143))
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
         let p = x.p;
@@ -1661,8 +1609,12 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-            } else if console_lanes && group > wave && ticket_on() {
-                // the flat id rounded down is not a host wave's base on every host (#1243 / #1261)
+            } else if console_lanes
+                && group > wave
+                && console_threads::ticket_on()
+                && console_threads::ticket_fits(s.lds_dwords)
+            {
+                // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
@@ -4262,70 +4214,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A console wave64 program in host waves of 32: the first console thread of this host wave
-    /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
-    fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves.or(self.ticket)?;
-        if let Some(v) = self.wave_base {
-            return Some(v);
-        }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lds = self.s.lds();
-        let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
-        let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
-        // fxceless PR #1261 (#1243): full waves take aligned blocks from the
-        // low 16 bits, partial tail waves take lanes from the high 16 bits.
-        let w = self.s.wave_size.unwrap_or(32);
-        let group: u32 = self.s.threads.map_or(w, |t| t.iter().product());
-        let one = self.s.m.i32(1);
-        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
-        let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
-        let rank = self.s.op(e, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, sum, unsigned]);
-        let kw = self.s.m.i32(w);
-        let full = self.s.m.cmp(e, pred::EQ, count, kw);
-        let first = self.s.m.cmp(e, pred::EQ, rank, zero);
-        let sixteen = self.s.m.i32(16);
-        let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
-        let take = self.s.m.select(e, full, kw, high);
-        let add = self.s.m.select(e, first, take, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
-        let low_mask = self.s.m.i32(0xffff);
-        let low = self.s.m.bin(e, Bin::And, found, low_mask);
-        let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
-        let blocks = self.s.m.i32(group / w * w);
-        let tail = self.s.m.bin(e, Bin::Add, blocks, past);
-        let base = self.s.m.select(e, full, low, tail);
-        self.s.flags |= flags::WAVE_OPS;
-        self.wave_base = Some(base);
-        self.wave_rank = Some(rank);
-        Some(base)
-    }
-
-    /// The console thread index of this thread in the group: `wave_base` plus the lane's rank
-    /// in its host wave, else the wave's first thread index rounded down plus the lane.
-    fn console_thread(&mut self) -> V {
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
-        if let Some(base) = self.wave_base() {
-            let rank = self.wave_rank.expect("made with the base");
-            return self.s.m.bin(e, Bin::Add, base, rank);
-        }
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
-        let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
-        let wave = self.s.wave_size.unwrap_or(32);
-        let mask = self.s.m.i32(!(wave - 1));
-        let base = self.s.m.bin(e, Bin::And, first, mask);
-        self.s.m.bin(e, Bin::Add, base, lane)
-    }
-
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
     /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
     fn console_lane(&mut self) -> V {
@@ -4749,7 +4637,9 @@ impl<'a> Lower<'a> {
     /// thread is relabelled so that its host lane is its console lane: the
     /// flat id is the wave's first lane's, rounded down to the wave size,
     /// plus the lane index. (A bijection while each host wave holds a
-    /// wave-aligned run of flat ids, as the console's waves do.)
+    /// wave-aligned run of flat ids, as the console's waves do; a group of
+    /// several host waves takes its threads from a group counter instead,
+    /// `console_thread`.)
     fn thread_id(&mut self, c: u8) -> Val {
         if !self.console_lanes {
             return self.compute_id("threadIdInGroup.i32", 95, c);
