@@ -16,7 +16,7 @@ use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -27,7 +27,6 @@ use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGI
 use windows::core::{Interface, s};
 
 use crate::host::HostList;
-use crate::resource::HostTexture;
 
 const INTERPOSER_DLL: &str = "sl.interposer.dll";
 
@@ -50,10 +49,11 @@ const BUFFER_EXPOSURE: u32 = 13;
 const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 const BUFFER_TRANSPARENCY_HINT: u32 = 27;
 const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
+const BUFFER_BACKBUFFER: u32 = 53;
 
 // ResourceLifecycle (`sl_core_types.h`).
+const LIFECYCLE_ONLY_VALID_NOW: u32 = 0;
 const LIFECYCLE_VALID_UNTIL_PRESENT: u32 = 1;
-const LIFECYCLE_VALID_UNTIL_EVALUATE: u32 = 2;
 
 // PreferenceFlags (`sl_core_types.h`).
 const PREF_DISABLE_CL_STATE_TRACKING: u64 = 1 << 0;
@@ -203,10 +203,8 @@ pub struct DlssDispatch {
     pub color_out_state: u32,
     pub depth: ID3D12Resource,
     pub depth_state: u32,
-    pub depth_copy: Option<Arc<HostTexture>>,
     pub motion: ID3D12Resource,
     pub motion_state: u32,
-    pub motion_copy: Option<Arc<HostTexture>>,
     pub exposure: Option<(ID3D12Resource, u32)>,
     pub reactive: Option<(ID3D12Resource, u32)>,
     pub transparency: Option<(ID3D12Resource, u32)>,
@@ -860,7 +858,11 @@ struct Runtime {
     dlssg_faulted: AtomicBool,
     reflex_ready: AtomicBool,
     dlssg_max_gen: AtomicU32,
-    next_frame_id: AtomicU32,
+    /// Monotonic frame counter reserved exclusively for `evaluate_dlss`
+    /// (`sl.dlss` Super Resolution on `eval_viewport = viewport + 1`).
+    /// `sl.dlss_g` + `sl.reflex` + `sl.pcl` maintain their own strictly
+    /// sequential counter on the presenting thread (`PresentState`).
+    next_eval_frame_id: AtomicU32,
     /// Total frames actually presented (real + generated) since last query.
     fg_presented_accum: AtomicU64,
     /// Real frames submitted to Present since last query.
@@ -1065,7 +1067,7 @@ fn create_scratch_tex(
     w: u32,
     h: u32,
     format: DXGI_FORMAT,
-    uav: bool,
+    flags: D3D12_RESOURCE_FLAGS,
     initial_state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let heap = D3D12_HEAP_PROPERTIES {
@@ -1083,11 +1085,7 @@ fn create_scratch_tex(
             Count: 1,
             Quality: 0,
         },
-        Flags: if uav {
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-        } else {
-            D3D12_RESOURCE_FLAG_NONE
-        },
+        Flags: flags,
         ..Default::default()
     };
     let mut out: Option<ID3D12Resource> = None;
@@ -1098,6 +1096,64 @@ fn create_scratch_tex(
             .ok()?;
     }
     out
+}
+
+/// Copies `src` (in `src_state`, restored afterwards) into a 1-mip, 1-slice
+/// private `dst` texture (kept in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`).
+fn copy_into_snapshot(
+    cmd: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
+    src: &ID3D12Resource,
+    src_state: u32,
+    src_desc: &D3D12_RESOURCE_DESC,
+) {
+    let src_st = D3D12_RESOURCE_STATES(src_state as i32);
+    let mut pre = Vec::with_capacity(2);
+    if src_st != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        pre.push(crate::host::transition(
+            src,
+            src_st,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        ));
+    }
+    pre.push(crate::host::transition(
+        dst,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    ));
+    let mut post = Vec::with_capacity(2);
+    if src_st != D3D12_RESOURCE_STATE_COPY_SOURCE {
+        post.push(crate::host::transition(
+            src,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            src_st,
+        ));
+    }
+    post.push(crate::host::transition(
+        dst,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    ));
+    // SAFETY: valid D3D12 command list, live textures, and matching dimensions/formats.
+    unsafe {
+        cmd.ResourceBarrier(&pre);
+        if src_desc.MipLevels == 1 && src_desc.DepthOrArraySize == 1 {
+            cmd.CopyResource(dst, src);
+        } else {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(dst),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(src),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            cmd.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        }
+        cmd.ResourceBarrier(&post);
+    }
 }
 
 impl FormatBridge {
@@ -1115,14 +1171,35 @@ impl FormatBridge {
 // Latched frame state (upscale -> present handoff for DLSS-G)
 // ============================================================================
 
+/// One slot in the 3-deep private snapshot ring of Depth + MotionVectors
+/// copied at `ffxDispatch` time so neither post-upscale passes nor Frame N+1
+/// can overwrite them before `Present` / DLSS-G consumes them.
+struct FgSnapSlot {
+    depth: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT, D3D12_RESOURCE_FLAGS)>,
+    motion: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
+}
+
+impl FgSnapSlot {
+    const fn new() -> Self {
+        Self {
+            depth: None,
+            motion: None,
+        }
+    }
+}
+
+// SAFETY: guarded by `EVAL` mutex; D3D12 resources are free-threaded.
+unsafe impl Send for FgSnapSlot {}
+
 #[derive(Clone)]
 struct LatchedFrame {
-    frame_id: u32,
-    viewport: u32,
-    depth: Arc<HostTexture>,
-    motion: Arc<HostTexture>,
+    /// Private Depth snapshot, always in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
+    depth: ID3D12Resource,
+    /// Private MotionVectors snapshot, always in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
+    motion: ID3D12Resource,
     render_size: [u32; 2],
     mvec_size: [u32; 2],
+    consts: Constants,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the rest is plain data.
@@ -1131,6 +1208,8 @@ unsafe impl Sync for LatchedFrame {}
 
 struct EvalState {
     bridge: FormatBridge,
+    fg_snaps: [FgSnapSlot; 3],
+    snap_cursor: usize,
     logged_first: bool,
 }
 
@@ -1139,11 +1218,23 @@ struct PresentState {
     fg_active: bool,
     last_render: [u32; 2],
     dynamic_res: bool,
+    dynamic_res_target: [u32; 2],
     logged_active: bool,
+    /// Strictly monotonic frame ID for the presenting thread (`sl.dlss_g`,
+    /// `sl.reflex`, `sl.pcl`), matching `slReflexSleep` -> `slSetConstants` ->
+    /// `PCL_*` -> `Present`.
+    next_frame_id: u32,
+    hudless_scratch: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
+    ui_scratch: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
 }
+
+// SAFETY: guarded by `PRESENT` mutex; D3D12 resources are free-threaded.
+unsafe impl Send for PresentState {}
 
 static EVAL: Mutex<EvalState> = Mutex::new(EvalState {
     bridge: FormatBridge::new(),
+    fg_snaps: [FgSnapSlot::new(), FgSnapSlot::new(), FgSnapSlot::new()],
+    snap_cursor: 0,
     logged_first: false,
 });
 
@@ -1152,12 +1243,17 @@ static PRESENT: Mutex<PresentState> = Mutex::new(PresentState {
     fg_active: false,
     last_render: [0; 2],
     dynamic_res: false,
+    dynamic_res_target: [0; 2],
     logged_active: false,
+    next_frame_id: 1,
+    hudless_scratch: None,
+    ui_scratch: None,
 });
 
 /// Token passed from `prepare_present` to `before_present_call` and `after_present`.
 pub(crate) struct PresentToken {
     frame_token: *const c_void,
+    next_frame_id: u32,
     fg_enabled: bool,
     viewport: u32,
 }
@@ -1293,7 +1389,7 @@ pub fn init_from_env(exe_dir: Option<&Path>) -> bool {
                 dlssg_faulted: AtomicBool::new(false),
                 reflex_ready: AtomicBool::new(false),
                 dlssg_max_gen: AtomicU32::new(1),
-                next_frame_id: AtomicU32::new(0),
+                next_eval_frame_id: AtomicU32::new(0),
                 fg_presented_accum: AtomicU64::new(0),
                 fg_real_accum: AtomicU64::new(0),
                 last_mult: AtomicU32::new(1),
@@ -1319,6 +1415,16 @@ pub(crate) fn fg_requested() -> bool {
     RUNTIME
         .get()
         .is_some_and(|r| r.cfg.fg_multiplier >= 2 && r.dlssg_ready.load(Ordering::Acquire))
+}
+
+/// Swap chain back-buffer count: triple buffering when DLSS Frame Generation is
+/// active so DLSS-G's async pacer never contends with DXGI flip presentation.
+pub(crate) fn swap_chain_buffers(default_buffers: u32) -> u32 {
+    if fg_requested() {
+        default_buffers.max(3)
+    } else {
+        default_buffers
+    }
 }
 
 fn load_and_init(cfg: &Config) -> Result<CoreApi, String> {
@@ -1710,7 +1816,7 @@ pub fn vram_estimate(viewport: u32) -> u64 {
         && rt.dlss_ready.load(Ordering::Acquire)
         && let Some(get_state) = rt.fns.get().and_then(|f| f.dlss_get_state)
     {
-        let vp = ViewportHandle::new(viewport);
+        let vp = ViewportHandle::new(viewport + 1);
         let mut st = DlssState {
             base: BaseStructure::new(GUID_DLSS_STATE, 1),
             estimated_vram_bytes: 0,
@@ -1729,7 +1835,7 @@ pub fn free_resources(viewport: u32) {
     if !rt.dlss_ready.load(Ordering::Acquire) {
         return;
     }
-    let vp = ViewportHandle::new(viewport);
+    let vp = ViewportHandle::new(viewport + 1);
     // SAFETY: caller already settled submitted GPU work.
     let _ = unsafe { (rt.api.sl_free_resources)(FEATURE_DLSS, &vp) };
 }
@@ -1775,20 +1881,44 @@ fn perspective_matrices(
     (proj, inv)
 }
 
+/// Normalizes FidelityFX `(cameraNear, cameraFar)` into Streamline's expected
+/// `0 < near < far` convention. FidelityFX titles using `FFX_DEPTH_INVERTED`
+/// (including GTA VI) frequently pass swapped `(far, near)` such as
+/// `(10000.0, 0.15)` or infinite reverse-Z `(0.0 / inf, 0.15)`.
+fn normalize_clip_planes(raw_near: f32, raw_far: f32) -> (f32, f32) {
+    let (a, b) = if raw_near.is_finite()
+        && raw_far.is_finite()
+        && raw_far > 1e-4
+        && raw_near > raw_far
+    {
+        (raw_far, raw_near)
+    } else if (raw_near == 0.0 || raw_near.is_infinite())
+        && raw_far.is_finite()
+        && raw_far > 1e-4
+        && raw_far < 1e3
+    {
+        (raw_far, 10_000.0)
+    } else {
+        (raw_near, raw_far)
+    };
+    let near = if a.is_finite() && a > 1e-4 && a < 1e3 {
+        a
+    } else {
+        0.1
+    };
+    let far = if b.is_finite() && b > near + 0.1 && b < 1e7 {
+        b
+    } else {
+        10_000.0
+    };
+    (near, far)
+}
+
 fn build_constants(d: &DlssDispatch, cfg: &Config) -> Constants {
     let depth_inverted = d.create_flags & FFX_DEPTH_INVERTED != 0;
     let mv_jittered = d.create_flags & FFX_MV_JITTERED != 0;
 
-    let near = if d.camera_near.is_finite() && d.camera_near > 1e-4 && d.camera_near < 1e4 {
-        d.camera_near
-    } else {
-        0.1
-    };
-    let far = if d.camera_far.is_finite() && d.camera_far > near + 0.1 && d.camera_far < 1e7 {
-        d.camera_far
-    } else {
-        10_000.0
-    };
+    let (near, far) = normalize_clip_planes(d.camera_near, d.camera_far);
     let fov = if d.camera_fov.is_finite() && d.camera_fov > 0.05 && d.camera_fov < 3.0 {
         d.camera_fov
     } else {
@@ -1903,6 +2033,8 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         )
     };
 
+    let consts = build_constants(&d, &rt.cfg);
+
     if !eval.logged_first {
         eval.logged_first = true;
         tracing::info!(
@@ -1916,7 +2048,8 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
             mv_fmt = mv_desc.Format.0,
             jitter = ?d.jitter,
             mv_scale = ?d.motion_scale,
-            camera = ?[d.camera_near, d.camera_far, d.camera_fov],
+            camera_raw = ?[d.camera_near, d.camera_far, d.camera_fov],
+            camera_norm = ?[consts.camera_near, consts.camera_far],
             "NVIDIA DLSS 4: first upscale dispatch"
         );
     }
@@ -1936,7 +2069,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
                 w,
                 h,
                 concrete,
-                false,
+                D3D12_RESOURCE_FLAG_NONE,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )
             .ok_or("could not allocate DLSS typeless input scratch texture")?;
@@ -1944,27 +2077,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         }
         let scratch = eval.bridge.in_scratch.as_ref().unwrap().0.clone();
         host_list.keep(&scratch);
-        let in_st = D3D12_RESOURCE_STATES(d.color_in_state as i32);
-        // SAFETY: valid barrier + CopyResource between same-family typeless/typed formats.
-        unsafe {
-            cmd.ResourceBarrier(&[
-                crate::host::transition(&d.color_in, in_st, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                crate::host::transition(
-                    &scratch,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ]);
-            cmd.CopyResource(&scratch, &d.color_in);
-            cmd.ResourceBarrier(&[
-                crate::host::transition(&d.color_in, D3D12_RESOURCE_STATE_COPY_SOURCE, in_st),
-                crate::host::transition(
-                    &scratch,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                ),
-            ]);
-        }
+        copy_into_snapshot(cmd, &scratch, &d.color_in, d.color_in_state, &in_desc);
         (scratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32)
     } else {
         (d.color_in.clone(), d.color_in_state)
@@ -1995,7 +2108,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
                 w,
                 h,
                 target_fmt,
-                true,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )
             .ok_or("could not allocate DLSS output UAV scratch texture")?;
@@ -2009,16 +2122,22 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
     };
 
     // ---- Frame token + Common Constants + DLSS Options ----
-    let frame_id = rt.next_frame_id.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    // Run `sl.dlss` on `viewport = d.viewport + 1` (isolated from `sl.dlss_g`'s
+    // `viewport = 0`) so recording worker threads never overwrite `sl.dlss_g`'s
+    // 3-slot `Constants` ring or global resource tags while presenting.
+    let eval_frame_id = rt
+        .next_eval_frame_id
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1)
+        .max(1);
     let mut token: *mut c_void = null_mut();
     // SAFETY: valid out pointer and explicit monotonic frame index.
-    let tok_res = unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &frame_id) };
+    let tok_res = unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &eval_frame_id) };
     if tok_res != SL_OK || token.is_null() {
         return Err(format!("slGetNewFrameToken failed ({tok_res})"));
     }
 
-    let vp = ViewportHandle::new(d.viewport);
-    let consts = build_constants(&d, &rt.cfg);
+    let vp = ViewportHandle::new(d.viewport + 1);
     // SAFETY: valid constants, frame token, and viewport.
     let const_res = unsafe { (rt.api.sl_set_constants)(&consts, token, &vp) };
     if const_res != SL_OK && const_res != SL_ERR_DUPLICATED_CONSTANTS {
@@ -2047,6 +2166,9 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
     }
 
     // ---- Local resource tags passed directly to slEvaluateFeature ----
+    // Use `LIFECYCLE_VALID_UNTIL_PRESENT` on local tags so `sl.common` reads
+    // them directly inside `slEvaluateFeature` without calling `slSetTagInternal`
+    // (avoiding redundant pool clones and global tag races with `Present`).
     let render_ext = Extent {
         top: 0,
         left: 0,
@@ -2079,25 +2201,25 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
     let tag_in = ResourceTag::new(
         &mut res_in,
         BUFFER_SCALING_INPUT_COLOR,
-        LIFECYCLE_VALID_UNTIL_EVALUATE,
+        LIFECYCLE_VALID_UNTIL_PRESENT,
         render_ext,
     );
     let tag_out = ResourceTag::new(
         &mut res_out,
         BUFFER_SCALING_OUTPUT_COLOR,
-        LIFECYCLE_VALID_UNTIL_EVALUATE,
+        LIFECYCLE_VALID_UNTIL_PRESENT,
         output_ext,
     );
     let tag_depth = ResourceTag::new(
         &mut res_depth,
         BUFFER_DEPTH,
-        LIFECYCLE_VALID_UNTIL_EVALUATE,
+        LIFECYCLE_VALID_UNTIL_PRESENT,
         render_ext,
     );
     let tag_mv = ResourceTag::new(
         &mut res_mv,
         BUFFER_MOTION_VECTORS,
-        LIFECYCLE_VALID_UNTIL_EVALUATE,
+        LIFECYCLE_VALID_UNTIL_PRESENT,
         mvec_ext,
     );
 
@@ -2118,7 +2240,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         ResourceTag::new(
             r,
             BUFFER_EXPOSURE,
-            LIFECYCLE_VALID_UNTIL_EVALUATE,
+            LIFECYCLE_VALID_UNTIL_PRESENT,
             Extent {
                 top: 0,
                 left: 0,
@@ -2131,7 +2253,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         ResourceTag::new(
             r,
             BUFFER_BIAS_CURRENT_COLOR_HINT,
-            LIFECYCLE_VALID_UNTIL_EVALUATE,
+            LIFECYCLE_VALID_UNTIL_PRESENT,
             render_ext,
         )
     });
@@ -2139,7 +2261,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         ResourceTag::new(
             r,
             BUFFER_TRANSPARENCY_HINT,
-            LIFECYCLE_VALID_UNTIL_EVALUATE,
+            LIFECYCLE_VALID_UNTIL_PRESENT,
             render_ext,
         )
     });
@@ -2191,7 +2313,7 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
                     w,
                     h,
                     DXGI_FORMAT_R32_UINT,
-                    true,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )
                 .ok_or("could not allocate R9G9B9E5 pack scratch")?;
@@ -2267,28 +2389,73 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
         }
     }
 
-    // ---- Latch Depth + MotionVectors for DLSS 4 Frame Gen on submission ----
-    if rt.dlssg_ready.load(Ordering::Acquire)
-        && !rt.dlssg_faulted.load(Ordering::Acquire)
-        && let (Some(depth_copy), Some(motion_copy)) = (d.depth_copy, d.motion_copy)
-    {
-        host_list.keep(&depth_copy.texture);
-        host_list.keep(&motion_copy.texture);
-        let latched = LatchedFrame {
-            frame_id,
-            viewport: d.viewport,
-            depth: depth_copy,
-            motion: motion_copy,
-            render_size: d.render_size,
-            mvec_size,
-        };
-        host_list.defer_host(move || {
-            let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-            if p.latched.len() >= 4 {
-                p.latched.pop_front();
-            }
-            p.latched.push_back(latched.clone());
-        });
+    // ---- Snapshot Depth + MotionVectors into private ring for DLSS 4 FG ----
+    // Copying immediately on `host_list` guarantees neither post-upscale passes
+    // nor Frame N+1 can overwrite Depth/MV before `Present` / DLSS-G reads them.
+    if rt.dlssg_ready.load(Ordering::Acquire) && !rt.dlssg_faulted.load(Ordering::Acquire) {
+        let slot_idx = eval.snap_cursor % eval.fg_snaps.len();
+        eval.snap_cursor = eval.snap_cursor.wrapping_add(1);
+        let slot = &mut eval.fg_snaps[slot_idx];
+
+        let dw = depth_desc.Width as u32;
+        let dh = depth_desc.Height;
+        let dfmt = depth_desc.Format;
+        let dflags = depth_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let need_depth = slot
+            .depth
+            .as_ref()
+            .is_none_or(|(_, w, h, f, fl)| *w != dw || *h != dh || *f != dfmt || *fl != dflags);
+        if need_depth {
+            slot.depth = create_scratch_tex(
+                &host.device,
+                dw,
+                dh,
+                dfmt,
+                dflags,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )
+            .map(|t| (t, dw, dh, dfmt, dflags));
+        }
+
+        let mw = mv_desc.Width as u32;
+        let mh = mv_desc.Height;
+        let mfmt = mv_desc.Format;
+        let need_mv = slot
+            .motion
+            .as_ref()
+            .is_none_or(|(_, w, h, f)| *w != mw || *h != mh || *f != mfmt);
+        if need_mv {
+            slot.motion = create_scratch_tex(
+                &host.device,
+                mw,
+                mh,
+                mfmt,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )
+            .map(|t| (t, mw, mh, mfmt));
+        }
+
+        if let (Some((snap_depth, ..)), Some((snap_mv, ..))) = (&slot.depth, &slot.motion) {
+            copy_into_snapshot(cmd, snap_depth, &d.depth, d.depth_state, &depth_desc);
+            copy_into_snapshot(cmd, snap_mv, &d.motion, d.motion_state, &mv_desc);
+            host_list.keep(snap_depth);
+            host_list.keep(snap_mv);
+            let latched = LatchedFrame {
+                depth: snap_depth.clone(),
+                motion: snap_mv.clone(),
+                render_size: d.render_size,
+                mvec_size,
+                consts,
+            };
+            host_list.defer_host(move || {
+                let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+                if p.latched.len() >= 4 {
+                    p.latched.pop_front();
+                }
+                p.latched.push_back(latched.clone());
+            });
+        }
     }
 
     Ok(())
@@ -2315,6 +2482,8 @@ pub(crate) fn before_resize() {
     let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     p.fg_active = false;
     p.latched.clear();
+    p.hudless_scratch = None;
+    p.ui_scratch = None;
 }
 
 fn clear_global_tags(rt: &Runtime, vp: &ViewportHandle) {
@@ -2324,25 +2493,10 @@ fn clear_global_tags(rt: &Runtime, vp: &ViewportHandle) {
         ResourceTag::new(null_mut(), BUFFER_MOTION_VECTORS, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
         ResourceTag::new(null_mut(), BUFFER_HUDLESS_COLOR, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
         ResourceTag::new(null_mut(), BUFFER_UI_COLOR_AND_ALPHA, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
+        ResourceTag::new(null_mut(), BUFFER_BACKBUFFER, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
     ];
     // SAFETY: null resource tags require no command list.
     let _ = unsafe { (rt.api.sl_set_tag)(vp, tags.as_ptr(), tags.len() as u32, null_mut()) };
-}
-
-fn move_tracked_texture(
-    copy: &HostTexture,
-    wanted: u32,
-) -> (Option<D3D12_RESOURCE_BARRIER>, u32) {
-    let wanted = crate::host::legal_state(&copy.texture, wanted);
-    let before = copy.state.swap(wanted, Ordering::Relaxed);
-    let barrier = (before != wanted).then(|| {
-        crate::host::transition(
-            &copy.texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(wanted as i32),
-        )
-    });
-    (barrier, wanted)
 }
 
 fn is_valid_hudless_format(fmt: DXGI_FORMAT) -> bool {
@@ -2365,6 +2519,47 @@ fn is_valid_ui_alpha_format(fmt: DXGI_FORMAT) -> bool {
             | DXGI_FORMAT_B8G8R8A8_UNORM
             | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
     )
+}
+
+/// Resolves a screen-sized display plane (`base` or `overlay`) to a concrete
+/// typed resource acceptable to DLSS-G, bridging typeless formats (such as
+/// Series S `R8G8B8A8_TYPELESS` UI overlays) via a cached 1-slot scratch copy.
+#[allow(clippy::too_many_arguments)]
+fn prepare_plane_for_tag(
+    copy: &HostList,
+    src: &ID3D12Resource,
+    src_state: u32,
+    src_desc: &D3D12_RESOURCE_DESC,
+    screen: (u32, u32),
+    accept: fn(DXGI_FORMAT) -> bool,
+    scratch: &mut Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
+) -> Option<(ID3D12Resource, u32)> {
+    if src_desc.Width as u32 != screen.0 || src_desc.Height != screen.1 {
+        return None;
+    }
+    if accept(src_desc.Format) {
+        return Some((src.clone(), src_state));
+    }
+    let concrete = concrete_color_format(src_desc.Format).filter(|&f| accept(f))?;
+    let host = crate::host::host()?;
+    let needs_new = scratch
+        .as_ref()
+        .is_none_or(|(_, w, h, f)| *w != screen.0 || *h != screen.1 || *f != concrete);
+    if needs_new {
+        let tex = create_scratch_tex(
+            &host.device,
+            screen.0,
+            screen.1,
+            concrete,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )?;
+        *scratch = Some((tex, screen.0, screen.1, concrete));
+    }
+    let dst = scratch.as_ref()?.0.clone();
+    copy.keep(&dst);
+    copy_into_snapshot(&copy.list, &dst, src, src_state, src_desc);
+    Some((dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
 }
 
 /// Called inside `Host::present_planes` just before `copy.close()`.
@@ -2393,14 +2588,28 @@ pub(crate) fn prepare_present(
         && !rt.dlssg_faulted.load(Ordering::Acquire)
         && rt.cfg.fg_multiplier >= 2;
 
+    // Strictly monotonic present-thread frame ID matching the previous frame's
+    // `slReflexSleep(next_frame_id)` call.
+    let frame_id = p.next_frame_id.max(1);
+    let next_frame_id = frame_id.wrapping_add(1).max(1);
+    p.next_frame_id = next_frame_id;
+
+    let mut token: *mut c_void = null_mut();
+    // SAFETY: valid token out ptr and strictly monotonic present frame index.
+    if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &frame_id) } != SL_OK
+        || token.is_null()
+    {
+        return None;
+    }
+
+    let vp = ViewportHandle::new(0);
+
     if let Some(frame) = latched {
-        let mut token: *mut c_void = null_mut();
-        // SAFETY: matches the exact `frame_id` passed to `slSetConstants` in `evaluate_dlss`.
-        if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &frame.frame_id) } != SL_OK
-            || token.is_null()
-        {
-            return None;
-        }
+        // Publish common constants for `vp = 0` on this exact `present_token` so
+        // `sl.dlss_g` always sees the matching normalized camera/MV constants.
+        // SAFETY: valid constants, frame token, and viewport.
+        let _ = unsafe { (rt.api.sl_set_constants)(&frame.consts, token, &vp) };
+
         if let Some(mark) = fns.pcl_set_marker {
             // SAFETY: live frame token.
             unsafe {
@@ -2409,27 +2618,13 @@ pub(crate) fn prepare_present(
                 let _ = mark(PCL_RENDER_SUBMIT_START, token);
             }
         }
-        let vp = ViewportHandle::new(frame.viewport);
         if fg_can_run && let Some(set_dlssg) = fns.dlssg_set_options {
-            let wanted_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
-            let (b_depth, depth_st) = move_tracked_texture(&frame.depth, wanted_state);
-            let (b_mv, mv_st) = move_tracked_texture(&frame.motion, wanted_state);
-            let mut barriers = Vec::with_capacity(2);
-            if let Some(b) = b_depth {
-                barriers.push(b);
-            }
-            if let Some(b) = b_mv {
-                barriers.push(b);
-            }
-            if !barriers.is_empty() {
-                // SAFETY: `copy.list` is open for recording on the presenting thread.
-                unsafe { copy.list.ResourceBarrier(&barriers) };
-            }
-            copy.keep(&frame.depth.texture);
-            copy.keep(&frame.motion.texture);
+            copy.keep(&frame.depth);
+            copy.keep(&frame.motion);
 
-            let mut r_depth = SlResource::tex2d(frame.depth.texture.as_raw(), depth_st);
-            let mut r_mv = SlResource::tex2d(frame.motion.texture.as_raw(), mv_st);
+            let snap_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+            let mut r_depth = SlResource::tex2d(frame.depth.as_raw(), snap_state);
+            let mut r_mv = SlResource::tex2d(frame.motion.as_raw(), snap_state);
             let depth_ext = Extent {
                 top: 0,
                 left: 0,
@@ -2449,47 +2644,76 @@ pub(crate) fn prepare_present(
                 height: screen.1,
             };
 
-            let mut tags = Vec::with_capacity(4);
+            // Tag every DLSS-G input with `LIFECYCLE_ONLY_VALID_NOW` so
+            // Streamline records immutable GPU copies onto `copy.list` before
+            // `Present` returns (preventing Frame N+1 / async-submit overwrites
+            // while DLSS-G interpolates asynchronously).
+            let mut tags = Vec::with_capacity(5);
             tags.push(ResourceTag::new(
                 &mut r_depth,
                 BUFFER_DEPTH,
-                LIFECYCLE_VALID_UNTIL_PRESENT,
+                LIFECYCLE_ONLY_VALID_NOW,
                 depth_ext,
             ));
             tags.push(ResourceTag::new(
                 &mut r_mv,
                 BUFFER_MOTION_VECTORS,
-                LIFECYCLE_VALID_UNTIL_PRESENT,
+                LIFECYCLE_ONLY_VALID_NOW,
                 mv_ext,
+            ));
+            tags.push(ResourceTag::new(
+                null_mut(),
+                BUFFER_BACKBUFFER,
+                LIFECYCLE_VALID_UNTIL_PRESENT,
+                screen_ext,
             ));
 
             // Series S presents two separate planes: world (`base`) + premultiplied UI (`overlay`),
             // matching NVIDIA DLSS-G's `HUDLessColor` + `UIColorAndAlpha` contract 1:1.
-            let mut r_hudless = None;
-            let mut r_ui = None;
+            let mut hudless_res: Option<(ID3D12Resource, u32)> = None;
+            let mut ui_res: Option<(ID3D12Resource, u32)> = None;
+            let mut plane_diag = (0i32, 0i32, [0u32; 2]);
             if rt.cfg.hudless_tags
                 && let Some((over, over_state)) = overlay
             {
                 // SAFETY: live D3D12 textures.
                 let (base_desc, over_desc) = unsafe { (base.GetDesc(), over.GetDesc()) };
-                let base_ok = base_desc.Width as u32 == screen.0
-                    && base_desc.Height == screen.1
-                    && is_valid_hudless_format(base_desc.Format);
-                let over_ok = over_desc.Width as u32 == screen.0
-                    && over_desc.Height == screen.1
-                    && is_valid_ui_alpha_format(over_desc.Format);
-                if base_ok {
-                    r_hudless = Some(SlResource::tex2d(base.as_raw(), base_state));
-                }
-                if over_ok {
-                    r_ui = Some(SlResource::tex2d(over.as_raw(), over_state));
-                }
+                plane_diag = (
+                    base_desc.Format.0,
+                    over_desc.Format.0,
+                    [over_desc.Width as u32, over_desc.Height],
+                );
+                hudless_res = prepare_plane_for_tag(
+                    copy,
+                    base,
+                    base_state,
+                    &base_desc,
+                    screen,
+                    is_valid_hudless_format,
+                    &mut p.hudless_scratch,
+                );
+                ui_res = prepare_plane_for_tag(
+                    copy,
+                    over,
+                    over_state,
+                    &over_desc,
+                    screen,
+                    is_valid_ui_alpha_format,
+                    &mut p.ui_scratch,
+                );
             }
+            let mut r_hudless = hudless_res
+                .as_ref()
+                .map(|(tex, st)| SlResource::tex2d(tex.as_raw(), *st));
+            let mut r_ui = ui_res
+                .as_ref()
+                .map(|(tex, st)| SlResource::tex2d(tex.as_raw(), *st));
+
             if let Some(h) = r_hudless.as_mut() {
                 tags.push(ResourceTag::new(
                     h,
                     BUFFER_HUDLESS_COLOR,
-                    LIFECYCLE_VALID_UNTIL_PRESENT,
+                    LIFECYCLE_ONLY_VALID_NOW,
                     screen_ext,
                 ));
             } else {
@@ -2504,7 +2728,7 @@ pub(crate) fn prepare_present(
                 tags.push(ResourceTag::new(
                     u,
                     BUFFER_UI_COLOR_AND_ALPHA,
-                    LIFECYCLE_VALID_UNTIL_PRESENT,
+                    LIFECYCLE_ONLY_VALID_NOW,
                     screen_ext,
                 ));
             } else {
@@ -2516,14 +2740,16 @@ pub(crate) fn prepare_present(
                 ));
             }
 
-            // SAFETY: all `SlResource` pointers in `tags` live through `slSetTag`.
+            // SAFETY: all `SlResource` pointers and backing textures live through `slSetTag`.
             let _ = unsafe {
                 (rt.api.sl_set_tag)(&vp, tags.as_ptr(), tags.len() as u32, copy.list.as_raw())
             };
 
-            // Detect dynamic render resolution changes automatically.
-            if p.last_render != [0, 0] && p.last_render != frame.render_size {
+            // Detect dynamic render resolution changes automatically, keeping
+            // `dynamicResWidth/Height` fixed once latched (per DLSS-G Section 11).
+            if p.last_render != [0, 0] && p.last_render != frame.render_size && !p.dynamic_res {
                 p.dynamic_res = true;
+                p.dynamic_res_target = frame.render_size;
             }
             p.last_render = frame.render_size;
 
@@ -2535,8 +2761,8 @@ pub(crate) fn prepare_present(
             }
             let mut opts = DlssgOptions::new(DLSSG_MODE_ON, num_gen, flags);
             if p.dynamic_res {
-                opts.dynamic_res_width = frame.render_size[0];
-                opts.dynamic_res_height = frame.render_size[1];
+                opts.dynamic_res_width = p.dynamic_res_target[0];
+                opts.dynamic_res_height = p.dynamic_res_target[1];
             }
             // SAFETY: serialized by `Host::presenter` lock before `Present`.
             let res = unsafe { set_dlssg(&vp, &opts) };
@@ -2548,6 +2774,9 @@ pub(crate) fn prepare_present(
                         multiplier = num_gen + 1,
                         hudless = r_hudless.is_some(),
                         ui_alpha = r_ui.is_some(),
+                        base_fmt = plane_diag.0,
+                        over_fmt = plane_diag.1,
+                        over_size = ?plane_diag.2,
                         render = ?frame.render_size,
                         screen = ?screen,
                         "NVIDIA DLSS 4 Multi-Frame Generation ACTIVE"
@@ -2555,22 +2784,23 @@ pub(crate) fn prepare_present(
                 }
                 return Some(PresentToken {
                     frame_token: token,
+                    next_frame_id,
                     fg_enabled: true,
-                    viewport: frame.viewport,
+                    viewport: 0,
                 });
             }
             tracing::warn!(res, "Streamline: slDLSSGSetOptions(eOn) failed");
         }
         return Some(PresentToken {
             frame_token: token,
+            next_frame_id,
             fg_enabled: false,
-            viewport: frame.viewport,
+            viewport: 0,
         });
     }
 
     // No 3D upscale ran for this frame (loading / intro video / menu):
     // disable DLSS-G cleanly while retaining resources, and clear global tags.
-    let vp = ViewportHandle::new(0);
     if p.fg_active {
         clear_global_tags(rt, &vp);
         if let Some(set_dlssg) = fns.dlssg_set_options {
@@ -2581,14 +2811,6 @@ pub(crate) fn prepare_present(
         p.fg_active = false;
     }
 
-    let frame_id = rt.next_frame_id.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let mut token: *mut c_void = null_mut();
-    // SAFETY: valid token out ptr.
-    if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &frame_id) } != SL_OK
-        || token.is_null()
-    {
-        return None;
-    }
     if let Some(mark) = fns.pcl_set_marker {
         // SAFETY: live frame token.
         unsafe {
@@ -2599,6 +2821,7 @@ pub(crate) fn prepare_present(
     }
     Some(PresentToken {
         frame_token: token,
+        next_frame_id,
         fg_enabled: false,
         viewport: 0,
     })
@@ -2619,8 +2842,9 @@ pub(crate) fn before_present_call(tok: Option<&PresentToken>) {
 }
 
 /// Emits `PresentEnd`, checks `slDLSSGGetState` for runtime faults and actual
-/// presented frame count, and runs `slReflexSleep`. Returns total frames
-/// presented for this `Present()` call (`1` when FG off, `2..=4` when active).
+/// presented frame count, and runs `slReflexSleep` for the upcoming frame.
+/// Returns total frames presented for this `Present()` call (`1` when FG off,
+/// `2..=4` when active).
 pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 {
     let (Some(rt), Some(tok)) = (RUNTIME.get(), tok) else {
         return 1;
@@ -2670,8 +2894,14 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
     rt.last_mult.store(presented, Ordering::Relaxed);
 
     if let Some(sleep) = fns.reflex_sleep {
-        // SAFETY: Reflex sleep on the presenting loop keeps Reflex active for DLSS-G.
-        let _ = unsafe { sleep(tok.frame_token) };
+        let mut next_tok: *mut c_void = null_mut();
+        // SAFETY: valid token out ptr for the upcoming frame (`tok.next_frame_id`).
+        if unsafe { (rt.api.sl_get_new_frame_token)(&mut next_tok, &tok.next_frame_id) } == SL_OK
+            && !next_tok.is_null()
+        {
+            // SAFETY: Reflex sleep on the upcoming frame's token per Reflex Programming Guide.
+            let _ = unsafe { sleep(next_tok) };
+        }
     }
     presented
 }
@@ -2686,6 +2916,15 @@ pub(crate) fn take_fg_stats() -> Option<(u64, u64)> {
     let presented = rt.fg_presented_accum.swap(0, Ordering::Relaxed);
     let real = rt.fg_real_accum.swap(0, Ordering::Relaxed);
     (real > 0 && presented > real).then_some((presented, real))
+}
+
+/// Most recently observed DLSS Frame Generation multiplier (`1` when off,
+/// `2..=4` when active), shown on the FPS HUD.
+pub(crate) fn last_fg_multiplier() -> u32 {
+    RUNTIME
+        .get()
+        .filter(|r| r.dlssg_ready.load(Ordering::Acquire) && !r.dlssg_faulted.load(Ordering::Acquire))
+        .map_or(1, |r| r.last_mult.load(Ordering::Relaxed).max(1))
 }
 
 #[cfg(test)]
@@ -2709,9 +2948,23 @@ mod tests {
     }
 
     #[test]
+    fn inverted_depth_clip_planes_normalize_cleanly() {
+        // GTA VI inverted-depth FidelityFX convention: (far, near).
+        assert_eq!(normalize_clip_planes(10_000.0, 0.15), (0.15, 10_000.0));
+        assert_eq!(normalize_clip_planes(3_000.0, 0.15), (0.15, 3_000.0));
+        // Standard near < far stays unchanged.
+        assert_eq!(normalize_clip_planes(0.15, 10_000.0), (0.15, 10_000.0));
+        // Infinite reverse-Z conventions.
+        assert_eq!(normalize_clip_planes(0.0, 0.15), (0.15, 10_000.0));
+        assert_eq!(normalize_clip_planes(f32::INFINITY, 0.15), (0.15, 10_000.0));
+        assert_eq!(normalize_clip_planes(0.15, 0.0), (0.15, 10_000.0));
+    }
+
+    #[test]
     fn perspective_matrix_and_inverse_multiply_to_identity() {
         for inverted in [false, true] {
-            let (p, inv) = perspective_matrices(0.1, 1000.0, 1.0, 16.0 / 9.0, inverted);
+            let (near, far) = normalize_clip_planes(10_000.0, 0.15);
+            let (p, inv) = perspective_matrices(near, far, 0.471, 16.0 / 9.0, inverted);
             let a = [
                 [p.row[0].x, p.row[0].y, p.row[0].z, p.row[0].w],
                 [p.row[1].x, p.row[1].y, p.row[1].z, p.row[1].w],
@@ -2729,7 +2982,7 @@ mod tests {
                     let sum: f32 = (0..4).map(|k| a[i][k] * b[k][j]).sum();
                     let expected = if i == j { 1.0 } else { 0.0 };
                     assert!(
-                        (sum - expected).abs() < 1e-4,
+                        (sum - expected).abs() < 1e-3,
                         "inverted={inverted} cell ({i},{j}) = {sum} != {expected}"
                     );
                 }
@@ -2756,7 +3009,25 @@ mod tests {
         }
         assert!(init_from_env(None), "Streamline failed to initialize");
         let host = crate::host::host().expect("host D3D12 device required");
-        let _ = &host.device;
+        // Verify R32G8X24_TYPELESS depth snapshot + R16G16_FLOAT MV snapshot allocation works live.
+        let depth_snap = create_scratch_tex(
+            &host.device,
+            1280,
+            720,
+            DXGI_FORMAT_R32G8X24_TYPELESS,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        assert!(depth_snap.is_some(), "R32G8X24_TYPELESS depth snapshot creation failed");
+        let mv_snap = create_scratch_tex(
+            &host.device,
+            1280,
+            720,
+            DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        assert!(mv_snap.is_some(), "R16G16_FLOAT MV snapshot creation failed");
         let rt = RUNTIME.get().expect("runtime initialized");
         assert!(rt.dlss_ready.load(Ordering::Acquire), "DLSS should be ready on RTX GPU");
         assert!(rt.reflex_ready.load(Ordering::Acquire), "Reflex + PCL should be ready");

@@ -208,19 +208,31 @@ fn glyph(c: char) -> [u8; 7] {
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
         'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
         _ => [0; 7],
     }
 }
 
 /// Formats the two HUD lines for `stats`.
 fn format_lines(stats: Stats) -> (String, String) {
-    let line1 = format!(
-        "{}.{} FPS | {}.{} MS",
-        stats.fps_tenths / 10,
-        stats.fps_tenths % 10,
-        stats.ms_tenths / 10,
-        stats.ms_tenths % 10,
-    );
+    let fg = crate::streamline::last_fg_multiplier();
+    let line1 = if fg >= 2 {
+        format!(
+            "{}.{} FPS ({fg}X FG) | {}.{} MS",
+            stats.fps_tenths / 10,
+            stats.fps_tenths % 10,
+            stats.ms_tenths / 10,
+            stats.ms_tenths % 10,
+        )
+    } else {
+        format!(
+            "{}.{} FPS | {}.{} MS",
+            stats.fps_tenths / 10,
+            stats.fps_tenths % 10,
+            stats.ms_tenths / 10,
+            stats.ms_tenths % 10,
+        )
+    };
     let cpu = if stats.cpu_pct <= 100 {
         format!("{}%", stats.cpu_pct)
     } else {
@@ -425,7 +437,7 @@ struct Ring {
     active: usize,
     active_w: u32,
     active_h: u32,
-    last_key: (u64, u64, u64),
+    last_key: (u64, u64, u64, u32),
     last_raster: Option<std::time::Instant>,
 }
 
@@ -478,16 +490,18 @@ pub(crate) fn draw(
             active: RING_SLOTS - 1,
             active_w: 0,
             active_h: 0,
-            last_key: (UNSET, u64::MAX, u64::MAX),
+            last_key: (UNSET, u64::MAX, u64::MAX, 0),
             last_raster: None,
         });
     }
     let Some(ring) = guard.as_mut() else {
         return;
     };
-    let key = (packed, waiting, if waiting > 0 { peak } else { 0 });
+    let fg_mult = crate::streamline::last_fg_multiplier();
+    let key = (packed, waiting, if waiting > 0 { peak } else { 0 }, fg_mult);
     let due = ring.last_key != key
         && (ring.last_key.0 != packed
+            || ring.last_key.3 != fg_mult
             || (waiting == 0 && ring.last_key.1 > 0)
             || ring.last_raster.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)));
     if due {

@@ -172,9 +172,6 @@ pub fn dlss_evaluate(req: TitleDlssDispatch) -> Result<(), String> {
     };
     let (color_out, color_out_state) = prep_tex(req.color_out.0, req.color_out.1, false)?;
 
-    let depth_copy = crate::resource::host_copy(req.depth.0);
-    let motion_copy = crate::resource::host_copy(req.motion.0);
-
     let dispatch = crate::streamline::DlssDispatch {
         viewport: req.viewport,
         create_flags: req.create_flags,
@@ -184,10 +181,8 @@ pub fn dlss_evaluate(req: TitleDlssDispatch) -> Result<(), String> {
         color_out_state,
         depth,
         depth_state,
-        depth_copy,
         motion,
         motion_state,
-        motion_copy,
         exposure,
         reactive,
         transparency,
