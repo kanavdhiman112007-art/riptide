@@ -1468,24 +1468,31 @@ pub(crate) fn probe_view_limit() {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
         // (The twins lie past the null slot. On 1M-capped hosts like NVIDIA,
-        // reserve the permanent null clamp slot BEFORE `DYNAMIC` so bindless
-        // `UMin(idx, limit)` never aliases live dynamic per-draw tables:
-        // `[0..fitted)` title <= `737_855`, `[737_855]` permanent null,
-        // `[737_856..1_000_000)` dynamic tables.)
-        let (views, limit) = if twins {
-            (RAW_TWINS, RAW_TWINS - 1)
+        // keep TWO permanent null slots:
+        // - `[0..fitted)` title slots (<= `737_854`),
+        // - `[737_854]` bindless permanent null (`bindless_view_heap_limit`),
+        // - `[737_855..999_999)` dynamic per-draw tables & memory views (`DYNAMIC`),
+        // - `[999_999]` heap-end permanent null (`view_heap_limit`).
+        // Bindless `ResourceHeap` accesses clamp to `737_854` so out-of-cap
+        // title indices never alias live dynamic tables, while `Table` and
+        // `USER_MEMORY_BASE` accesses still reach `[737_855..999_999)` and
+        // clamp to `999_999`.)
+        let (views, limit, bindless_limit) = if twins {
+            (RAW_TWINS, RAW_TWINS - 1, 0)
         } else if fits(UNCAPPED_VIEWS) {
-            (UNCAPPED_VIEWS, UNCAPPED_VIEWS - 1)
+            (UNCAPPED_VIEWS, UNCAPPED_VIEWS - 1, 0)
         } else {
-            (PORTABLE_VIEWS, PORTABLE_VIEWS - 1 - DYNAMIC)
+            (PORTABLE_VIEWS, PORTABLE_VIEWS - 1, PORTABLE_VIEWS - 2 - DYNAMIC)
         };
         tracing::info!(
             views,
             limit,
+            bindless_limit,
             raw_twins = twins,
-            "host view heaps hold {views} views; bindless indices clamp to null slot {limit} from the first shader on"
+            "host view heaps hold {views} views; view indices clamp to {limit} (bindless to {bindless_limit}) from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(limit);
+        victory_shader::emit::set_bindless_view_heap_limit(bindless_limit);
     });
 }
 
@@ -1561,6 +1568,11 @@ impl HostHeap {
         } else {
             victory_shader::emit::view_heap_limit()
         };
+        let bindless = if sampler {
+            0
+        } else {
+            victory_shader::emit::bindless_view_heap_limit()
+        };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
         let (heap, count, dynamic_base, size) = if null == 0 {
@@ -1571,19 +1583,27 @@ impl HostHeap {
                     return None;
                 }
             }
-        } else if raw == 0 && null == PORTABLE_VIEWS - 1 - DYNAMIC {
-            // 1M-capped host (NVIDIA): `[0..fitted)` title slots, `[fitted..=null]`
-            // permanent null slots (bindless clamp target `null`), and
-            // `[null + 1..PORTABLE_VIEWS)` dynamic per-draw tables.
+        } else if raw == 0 && bindless != 0 {
+            // 1M-capped host (NVIDIA): `[0..fitted)` title slots, `[fitted..=bindless]`
+            // permanent null slots (bindless clamp target `bindless`),
+            // `[bindless + 1..bindless + 1 + extra)` dynamic per-draw tables & memory
+            // views, and `[null]` (`PORTABLE_VIEWS - 1`) end permanent null slot.
             let size = PORTABLE_VIEWS;
-            let fitted = if count <= null {
+            debug_assert!(bindless + 1 + extra <= null && null < size);
+            let fitted = if count <= bindless {
                 count
             } else {
-                tracing::warn!(count, null, size, "host view heap capped at {size}; views past {null} read the null slot");
-                null
+                tracing::warn!(
+                    count,
+                    bindless,
+                    null,
+                    size,
+                    "host view heap capped at {size}; bindless views past {bindless} read the null slot"
+                );
+                bindless
             };
             match make(size) {
-                Ok(heap) => (heap, fitted, null + 1, size),
+                Ok(heap) => (heap, fitted, bindless + 1, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, size, "no host view heap");
                     return None;
@@ -5846,6 +5866,30 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(base));
         assert_eq!(heap.dynamic(40), Some(base + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn dynamic_slots_stay_inside_heap_limit_and_isolated_from_bindless_null() {
+        let Some(heap) = HostHeap::new(false, 1_245_184) else {
+            return; // no host GPU
+        };
+        let heap_limit = victory_shader::emit::view_heap_limit();
+        let bindless_limit = victory_shader::emit::bindless_view_heap_limit();
+        // Dynamic slots must stay strictly below `view_heap_limit()` so table
+        // and `USER_MEMORY_BASE` heap lookups are never clamped to null.
+        assert!(
+            heap.dynamic_base + heap.dynamic <= heap_limit,
+            "dynamic range [{}..{}) exceeds view_heap_limit {heap_limit}",
+            heap.dynamic_base,
+            heap.dynamic_base + heap.dynamic
+        );
+        assert_eq!(heap.kept_slot(heap_limit), None);
+        if bindless_limit != 0 {
+            // 1M-capped NVIDIA layout: title < bindless_null < dynamic < heap_null.
+            assert!(heap.count <= bindless_limit);
+            assert_eq!(heap.dynamic_base, bindless_limit + 1);
+            assert_eq!(heap.kept_slot(bindless_limit), None);
+        }
     }
 
     #[test]

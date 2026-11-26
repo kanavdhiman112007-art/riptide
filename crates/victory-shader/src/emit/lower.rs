@@ -1139,10 +1139,16 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, the bindless-only clamp limit, where the raw
+/// twins of its views start, and what it writes for the console's own hardware.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::bindless_view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -7363,6 +7369,34 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// Whether every leaf of `src` is a bindless `ResourceHeap` descriptor
+    /// load (never a dynamic per-draw `Table`). Such indices only ever refer
+    /// to title slots `[0..count)`, so on 1M-capped hosts they clamp to
+    /// [`super::shader::bindless_view_heap_limit`] instead of the heap end.
+    fn is_bindless_only(&self, src: &Source) -> bool {
+        let leaves = src.leaves();
+        !leaves.is_empty()
+            && leaves.iter().all(|leaf| {
+                let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                    return false;
+                };
+                self.scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+            })
+    }
+
+    fn heap_clamp(&self, src: &Source, bounded: bool) -> super::shader::HeapClamp {
+        if bounded {
+            super::shader::HeapClamp::None
+        } else if self.is_bindless_only(src) {
+            super::shader::HeapClamp::Bindless
+        } else {
+            super::shader::HeapClamp::Heap
+        }
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -7379,12 +7413,13 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
+                let clamp = self.heap_clamp(src, bounded);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
                 let h = self
                     .s
-                    .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                    .heap_handle_clamped(self.cur, index, sampler, per_lane, props, clamp);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -7432,7 +7467,8 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let clamp = self.heap_clamp(src, bounded);
+                Ok(self.s.heap_handle_clamped(self.cur, index, sampler, false, props, clamp))
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -7451,7 +7487,8 @@ impl<'a> Lower<'a> {
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let clamp = self.heap_clamp(src, bounded);
+                Ok(self.s.heap_handle_clamped(self.cur, index, sampler, false, props, clamp))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -7459,7 +7496,8 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let clamp = self.heap_clamp(src, bounded);
+                Ok(self.s.heap_handle_clamped(self.cur, index, sampler, true, props, clamp))
             }
         }
     }
@@ -7722,8 +7760,21 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
-        // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        // compute one too): a root view has no bounds of its own. For bindless
+        // `ResourceHeap` lookups on 1M-capped hosts, clamp to the bindless null
+        // slot so out-of-cap title indices read stride 0 instead of a dynamic
+        // table's stride.
+        let max_slot = if srv_slot == super::shader::SLOT_STRIDES {
+            let b = super::shader::bindless_view_heap_limit();
+            if b != 0 {
+                b.min(super::shader::SLOT_STRIDES_COUNT - 1)
+            } else {
+                super::shader::SLOT_STRIDES_COUNT - 1
+            }
+        } else {
+            super::shader::SLOT_STRIDES_COUNT - 1
+        };
+        let last = self.s.m.i32(max_slot);
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         self.s.m.tag(slot, Tag::Clamp);
