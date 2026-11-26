@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -789,6 +789,16 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+}
+
+#[cfg(windows)]
+mod precompile;
+
+/// Pre-compiles saved early shaders and host pipelines into the pipeline
+/// library before the title starts executing (`VICTORY_PRECOMPILE=0` skips).
+#[cfg(windows)]
+pub fn precompile_early() {
+    precompile::run();
 }
 
 /// Shader/pipeline compilation queue progress `(waiting, peak)` for the HUD.

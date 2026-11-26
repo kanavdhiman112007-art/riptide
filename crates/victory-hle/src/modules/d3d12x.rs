@@ -78,6 +78,13 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Pre-compiles saved early shaders and host pipelines before the title runs
+/// (`VICTORY_PRECOMPILE=0` skips).
+pub fn precompile_pipelines() {
+    #[cfg(windows)]
+    victory_gpu::pipeline::precompile_early();
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",
