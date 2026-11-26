@@ -355,6 +355,30 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Flushes every command recorded so far into thin list `this` onto its
+/// backing host-backed list and waits for worker threads to finish translating
+/// those chunks, returning the backing list open for external recording.
+pub(super) fn flush_to_back(this: This) -> Option<This> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: a command list is recorded by one title thread at a time.
+    let front = unsafe { &mut (*this.cast_mut().cast::<List>()).thin };
+    if front.closed {
+        return None;
+    }
+    front.hand_over();
+    let recording = front.recording.clone()?;
+    let mut inner = held(&recording.inner);
+    while !inner.chunks.is_empty() || inner.running {
+        inner = recording.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+    }
+    if inner.closed || inner.back == 0 {
+        return None;
+    }
+    Some(inner.back as This)
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {

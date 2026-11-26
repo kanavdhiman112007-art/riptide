@@ -919,6 +919,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::streamline::attach_device(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -957,10 +958,13 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = crate::streamline::create_presenting_queue(
+            &device,
+            &D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            },
+        )?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -8868,7 +8872,20 @@ impl Meter {
         crate::queue::behind_line(frames);
         let gpu_busy = card_clock_line(frames, ms);
         let vram = host().and_then(|h| h.video_memory());
-        crate::fpsbox::record(fps, ms, gpu_busy, vram);
+        let (display_fps, display_ms) = match crate::streamline::take_fg_stats() {
+            Some((presented, real)) => {
+                let mult = presented as f64 / real as f64;
+                tracing::info!(
+                    base_fps = format_args!("{fps:.1}"),
+                    output_fps = format_args!("{:.1}", fps * mult),
+                    multiplier = format_args!("{mult:.2}x"),
+                    "NVIDIA DLSS-G output rate"
+                );
+                (fps * mult, ms / mult)
+            }
+            None => (fps, ms),
+        };
+        crate::fpsbox::record(display_fps, display_ms, gpu_busy, vram);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -9168,6 +9185,7 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            crate::streamline::before_resize();
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -9365,6 +9383,13 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let sl_token = crate::streamline::prepare_present(
+                copy,
+                texture,
+                state_u32,
+                overlay,
+                (width, height),
+            );
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -9390,7 +9415,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::streamline::before_present_call(sl_token.as_ref());
+            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let _ = crate::streamline::after_present(sl_token, presented.is_ok());
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9430,9 +9457,12 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = crate::streamline::create_swap_chain(
+                &factory,
+                &self.queue,
+                hwnd,
+                &desc,
+            )?;
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
