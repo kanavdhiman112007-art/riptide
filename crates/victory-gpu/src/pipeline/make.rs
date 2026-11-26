@@ -224,12 +224,12 @@ fn gameplay_wait_budget() -> Duration {
 }
 
 /// Maximum concurrent non-screen pipeline compiler workers during active
-/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 5).clamp(2, 4)`),
-/// keeping the CPU responsive for game threads, thin list workers, and async submit.
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 3).clamp(3, 6)`),
+/// compiling scene-cut bursts promptly while leaving headroom for game threads.
 fn gameplay_worker_cap_for(asked: Option<usize>, processors: usize) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors / 5).clamp(2, 4),
+        None => (processors / 3).clamp(3, 6),
     }
 }
 
@@ -273,7 +273,16 @@ fn effective_wait_budget(screen: bool, scene_input: bool, gameplay: bool) -> Dur
     if screen {
         screen_budget()
     } else if gameplay && !scene_input {
-        gameplay_wait_budget().min(wait_budget())
+        let base = gameplay_wait_budget();
+        // During multi-pipeline scene-cut bursts (e.g. camera cuts into a new
+        // interior), allow up to 3x the normal gameplay wait (capped at 12 ms)
+        // so lights/meshes appear promptly without multi-hundred-ms freezes.
+        let burst = if WAITING.load(Ordering::Relaxed) >= 3 {
+            base.saturating_mul(3).min(Duration::from_millis(12)).max(base)
+        } else {
+            base
+        };
+        burst.min(wait_budget())
     } else {
         wait_budget()
     }
@@ -843,9 +852,9 @@ mod tests {
 
     #[test]
     fn gameplay_pipeline_policy_bounds_workers_and_frame_wait() {
-        assert_eq!(gameplay_worker_cap_for(None, 8), 2);
-        assert_eq!(gameplay_worker_cap_for(None, 16), 3);
-        assert_eq!(gameplay_worker_cap_for(None, 32), 4);
+        assert_eq!(gameplay_worker_cap_for(None, 8), 3);
+        assert_eq!(gameplay_worker_cap_for(None, 16), 5);
+        assert_eq!(gameplay_worker_cap_for(None, 32), 6);
         assert_eq!(gameplay_worker_cap_for(Some(0), 16), 1);
         assert_eq!(gameplay_worker_cap_for(Some(6), 16), 6);
 

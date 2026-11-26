@@ -2677,29 +2677,9 @@ impl State {
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                // Upload this skin-bake draw's own source textures FIRST (including
-                // stale-evicted views revived via `texture_slots_requeue`; fork PR #1264).
-                let sources = tables.and_then(|t| self.bake_sources(t, heap, host));
-                let mut sourced_done = [0u64; 4];
-                let sourced_skipped = false;
-                if let Some(s) = &sources
-                    && source_mode == BakeMode::Upload
-                    && (!s.queued.is_empty() || !s.unmade.is_empty())
-                {
-                    // Skin-bake draws run once per ped and permanently bake their
-                    // source textures into the character's head/body atlas: never
-                    // skip them for the soft VRAM room line (hard OOM/commit gates
-                    // inside `heap_textures` and `source_limit` still bound them).
-                    host.texture_slots_requeue(&s.unmade, frame);
-                    let wanted: Vec<u32> = s.queued.iter().chain(&s.unmade).copied().collect();
-                    PASS_SOURCES.set(Some(wanted));
-                    PASS_SOURCED.set([0; 4]);
-                    PASS_BUDGET.set(Some((left.max(500), source_limit, true)));
-                    let _ = self.heap_textures(bake_list, heap, host, Some(&mut sync));
-                    PASS_BUDGET.set(None);
-                    PASS_SOURCES.set(None);
-                    sourced_done = PASS_SOURCED.get();
-                }
+                // Run the general bindless texture pass FIRST so any slot
+                // remapped or evicted by it is immediately seen and revived by
+                // `bake_sources` below before the one-shot skin bake executes.
                 let run_pass = left > 0
                     && (first
                         || !exact
@@ -2726,6 +2706,29 @@ impl State {
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     PASS_BUDGET.set(None);
                 }
+                // Upload this skin-bake draw's own source textures (including
+                // stale-evicted views revived via `texture_slots_requeue`; fork PR #1264).
+                let sources = tables.and_then(|t| self.bake_sources(t, heap, host));
+                let mut sourced_done = [0u64; 4];
+                let sourced_skipped = false;
+                if let Some(s) = &sources
+                    && source_mode == BakeMode::Upload
+                    && (!s.queued.is_empty() || !s.unmade.is_empty())
+                {
+                    // Skin-bake draws run once per ped and permanently bake their
+                    // source textures into the character's head/body atlas: never
+                    // skip them for the soft VRAM room line (hard OOM/commit gates
+                    // inside `heap_textures` and `source_limit` still bound them).
+                    host.texture_slots_requeue(&s.unmade, frame);
+                    let wanted: Vec<u32> = s.queued.iter().chain(&s.unmade).copied().collect();
+                    PASS_SOURCES.set(Some(wanted));
+                    PASS_SOURCED.set([0; 4]);
+                    PASS_BUDGET.set(Some((left.max(500), source_limit, true)));
+                    let _ = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    PASS_BUDGET.set(None);
+                    PASS_SOURCES.set(None);
+                    sourced_done = PASS_SOURCED.get();
+                }
                 crate::texture::BAKING.set(false);
                 if bake_list.has_recorded_work() {
                     bake_list.close();
@@ -2741,7 +2744,46 @@ impl State {
                 host.texture_slots_flip();
                 drop(sync.keep);
                 if let Some(s) = &sources {
-                    Self::log_bake_sources(p, s, sourced_done, Self::bake_missing(s, host), sourced_skipped);
+                    let mut missing = Self::bake_missing(s, host);
+                    // One-shot safety retry if a concurrent worker invalidated or
+                    // evicted a bake source slot between initial scan and publish.
+                    if missing > 0
+                        && source_mode == BakeMode::Upload
+                        && let Some(t) = tables
+                        && let Some(retry) = self.bake_sources(t, heap, host)
+                        && (!retry.queued.is_empty() || !retry.unmade.is_empty())
+                    {
+                        let mut retry_sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                        crate::texture::BAKING.set(exact);
+                        host.texture_slots_requeue(&retry.unmade, frame);
+                        let wanted: Vec<u32> = retry.queued.iter().chain(&retry.unmade).copied().collect();
+                        PASS_SOURCES.set(Some(wanted));
+                        PASS_SOURCED.set([0; 4]);
+                        PASS_BUDGET.set(Some((500, source_limit, true)));
+                        let _ = self.heap_textures(bake_list, heap, host, Some(&mut retry_sync));
+                        PASS_BUDGET.set(None);
+                        PASS_SOURCES.set(None);
+                        crate::texture::BAKING.set(false);
+                        let extra = PASS_SOURCED.get();
+                        for (dst, add) in sourced_done.iter_mut().zip(extra) {
+                            *dst += add;
+                        }
+                        if bake_list.has_recorded_work() {
+                            bake_list.close();
+                            gpu.execute_sync_internal(bake_list);
+                            bake_list.reset();
+                        } else if !retry_sync.publish.is_empty() {
+                            crate::host::settle_for_fence();
+                        }
+                        for (index, handle, key) in retry_sync.publish {
+                            let _ = host.publish_uploaded_slot(index, handle, key);
+                        }
+                        host.texture_views_remade();
+                        host.texture_slots_flip();
+                        drop(retry_sync.keep);
+                        missing = Self::bake_missing(s, host);
+                    }
+                    Self::log_bake_sources(p, s, sourced_done, missing, sourced_skipped);
                 }
                 if run_pass && served && exact {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);

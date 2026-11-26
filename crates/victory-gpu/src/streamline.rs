@@ -67,6 +67,15 @@ const SL_INVALID_BOOL: u8 = 2;
 // Result (`sl_result.h`).
 const SL_OK: i32 = 0;
 const SL_ERR_DUPLICATED_CONSTANTS: i32 = 28;
+const SL_WARN_OUT_OF_VRAM: i32 = 39;
+
+/// Non-fatal Streamline results for DLSS-G calls: `eWarnOutOfVRAM (39)` is a
+/// warning returned *after* `slDLSSGSetOptions` / `slDLSSGGetState` applies
+/// options or populates state, so treating it as an error would desync our
+/// tracking from `sl.dlss_g`'s active state.
+fn sl_ok_or_vram_warn(res: i32) -> bool {
+    res == SL_OK || res == SL_WARN_OUT_OF_VRAM
+}
 
 // ReflexMode (`sl_reflex.h`).
 const REFLEX_LOW_LATENCY: u32 = 1;
@@ -857,11 +866,14 @@ struct Runtime {
     dlssg_faulted: AtomicBool,
     reflex_ready: AtomicBool,
     dlssg_max_gen: AtomicU32,
-    /// Monotonic frame counter reserved exclusively for `evaluate_dlss`
-    /// (`sl.dlss` Super Resolution on `eval_viewport = viewport + 1`).
-    /// `sl.dlss_g` + `sl.reflex` + `sl.pcl` maintain their own strictly
-    /// sequential counter on the presenting thread (`PresentState`).
-    next_eval_frame_id: AtomicU32,
+    /// Shared Streamline frame-ID space anchored by the presenting thread so
+    /// `evaluate_dlss` (`vp = 1`) and `prepare_present` (`vp = 0`) never pass
+    /// competing frame-ID sequences into `sl.interposer`'s 6-slot token ring.
+    current_present_frame_id: AtomicU32,
+    /// Whether `slDLSSGSetOptions(eOn)` is currently armed for 3D gameplay.
+    fg_armed: AtomicBool,
+    /// Logged once if Streamline ever returns `SL_WARN_OUT_OF_VRAM (39)`.
+    logged_vram_warn: AtomicBool,
     /// Total frames actually presented (real + generated) since last query.
     fg_presented_accum: AtomicU64,
     /// Real frames submitted to Present since last query.
@@ -1260,7 +1272,7 @@ static PRESENT: Mutex<PresentState> = Mutex::new(PresentState {
 
 /// Token passed from `prepare_present` to `before_present_call` and `after_present`.
 pub(crate) struct PresentToken {
-    frame_token: *const c_void,
+    frame_id: u32,
     next_frame_id: u32,
     fg_enabled: bool,
     viewport: u32,
@@ -1397,7 +1409,9 @@ pub fn init_from_env(exe_dir: Option<&Path>) -> bool {
                 dlssg_faulted: AtomicBool::new(false),
                 reflex_ready: AtomicBool::new(false),
                 dlssg_max_gen: AtomicU32::new(1),
-                next_eval_frame_id: AtomicU32::new(0),
+                current_present_frame_id: AtomicU32::new(1),
+                fg_armed: AtomicBool::new(false),
+                logged_vram_warn: AtomicBool::new(false),
                 fg_presented_accum: AtomicU64::new(0),
                 fg_real_accum: AtomicU64::new(0),
                 last_mult: AtomicU32::new(1),
@@ -1758,7 +1772,7 @@ pub(crate) fn create_swap_chain(
                     let vp = ViewportHandle::new(0);
                     if let Some(get_state) = rt.fns.get().and_then(|f| f.dlssg_get_state) {
                         // SAFETY: valid viewport + state out struct.
-                        if unsafe { get_state(&vp, &mut state, null()) } == SL_OK
+                        if sl_ok_or_vram_warn(unsafe { get_state(&vp, &mut state, null()) })
                             && state.num_frames_to_generate_max > 0
                         {
                             rt.dlssg_max_gen
@@ -2131,15 +2145,12 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
 
     // ---- Frame token + Common Constants + DLSS Options ----
     // Run `sl.dlss` on `viewport = d.viewport + 1` (isolated from `sl.dlss_g`'s
-    // `viewport = 0`) so recording worker threads never overwrite `sl.dlss_g`'s
-    // 3-slot `Constants` ring or global resource tags while presenting.
-    let eval_frame_id = rt
-        .next_eval_frame_id
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1)
-        .max(1);
+    // `viewport = 0`) using the presenting thread's current monotonic frame ID
+    // so `evaluate_dlss` and `prepare_present` share one coherent Streamline
+    // frame-number space instead of stomping `sl.interposer`'s 6-slot ring.
+    let eval_frame_id = rt.current_present_frame_id.load(Ordering::Acquire).max(1);
     let mut token: *mut c_void = null_mut();
-    // SAFETY: valid out pointer and explicit monotonic frame index.
+    // SAFETY: valid out pointer and shared monotonic frame index.
     let tok_res = unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &eval_frame_id) };
     if tok_res != SL_OK || token.is_null() {
         return Err(format!("slGetNewFrameToken failed ({tok_res})"));
@@ -2505,6 +2516,7 @@ pub(crate) fn before_resize() {
     }
     let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     p.fg_active = false;
+    rt.fg_armed.store(false, Ordering::Release);
     p.latched.clear();
     p.hudless_scratch = None;
     p.ui_scratch = None;
@@ -2642,6 +2654,8 @@ pub(crate) fn prepare_present(
     let frame_id = p.next_frame_id.max(1);
     let next_frame_id = frame_id.wrapping_add(1).max(1);
     p.next_frame_id = next_frame_id;
+    rt.current_present_frame_id
+        .store(next_frame_id, Ordering::Release);
 
     let mut token: *mut c_void = null_mut();
     // SAFETY: valid token out ptr and strictly monotonic present frame index.
@@ -2693,28 +2707,23 @@ pub(crate) fn prepare_present(
                 height: screen.1,
             };
 
-            // Tag every DLSS-G input with `LIFECYCLE_ONLY_VALID_NOW` so
-            // Streamline records immutable GPU copies onto `copy.list` before
-            // `Present` returns (preventing Frame N+1 / async-submit overwrites
-            // while DLSS-G interpolates asynchronously).
-            let mut tags = Vec::with_capacity(5);
+            // `frame.depth` and `frame.motion` are already private 3-slot ring
+            // snapshots that remain immutable through `Present`, so tag them
+            // `LIFECYCLE_VALID_UNTIL_PRESENT` (avoids redundant VRAM clones inside
+            // `sl.common`). Omit `BUFFER_BACKBUFFER` when running full-screen per
+            // DLSS-G Programming Guide Section 5.0 (only tag it for a subrect).
+            let mut tags = Vec::with_capacity(4);
             tags.push(ResourceTag::new(
                 &mut r_depth,
                 BUFFER_DEPTH,
-                LIFECYCLE_ONLY_VALID_NOW,
+                LIFECYCLE_VALID_UNTIL_PRESENT,
                 depth_ext,
             ));
             tags.push(ResourceTag::new(
                 &mut r_mv,
                 BUFFER_MOTION_VECTORS,
-                LIFECYCLE_ONLY_VALID_NOW,
-                mv_ext,
-            ));
-            tags.push(ResourceTag::new(
-                null_mut(),
-                BUFFER_BACKBUFFER,
                 LIFECYCLE_VALID_UNTIL_PRESENT,
-                screen_ext,
+                mv_ext,
             ));
 
             // Series S presents two separate planes: world (`base`) + premultiplied UI (`overlay`),
@@ -2833,11 +2842,19 @@ pub(crate) fn prepare_present(
             }
             // SAFETY: serialized by `Host::presenter` lock before `Present`.
             let res = unsafe { set_dlssg(&vp, &opts) };
-            if res == SL_OK {
+            if res == SL_WARN_OUT_OF_VRAM && !rt.logged_vram_warn.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    res,
+                    "Streamline: slDLSSGSetOptions(eOn) returned eWarnOutOfVRAM (39); keeping DLSS-G active state synced"
+                );
+            }
+            if sl_ok_or_vram_warn(res) {
                 let was_active = p.fg_active;
                 p.fg_active = true;
+                rt.fg_armed.store(true, Ordering::Release);
                 if !p.logged_active {
                     p.logged_active = true;
+                    let (has_focus, fg_pid, my_pid) = window_has_focus();
                     tracing::info!(
                         multiplier = num_gen + 1,
                         hudless = r_hudless.is_some(),
@@ -2847,6 +2864,9 @@ pub(crate) fn prepare_present(
                         over_size = ?plane_diag.2,
                         render = ?frame.render_size,
                         screen = ?screen,
+                        has_focus,
+                        fg_pid,
+                        my_pid,
                         "NVIDIA DLSS 4 Multi-Frame Generation ACTIVE"
                     );
                 } else if !was_active && p.transition_logs < 16 {
@@ -2859,7 +2879,7 @@ pub(crate) fn prepare_present(
                     );
                 }
                 return Some(PresentToken {
-                    frame_token: token,
+                    frame_id,
                     next_frame_id,
                     fg_enabled: true,
                     viewport: 0,
@@ -2868,7 +2888,7 @@ pub(crate) fn prepare_present(
             tracing::warn!(res, "Streamline: slDLSSGSetOptions(eOn) failed");
         }
         return Some(PresentToken {
-            frame_token: token,
+            frame_id,
             next_frame_id,
             fg_enabled: false,
             viewport: 0,
@@ -2885,6 +2905,7 @@ pub(crate) fn prepare_present(
             let _ = unsafe { set_dlssg(&vp, &opts) };
         }
         p.fg_active = false;
+        rt.fg_armed.store(false, Ordering::Release);
         if p.transition_logs < 16 {
             p.transition_logs += 1;
             tracing::info!("NVIDIA DLSS-G paused (no 3D upscale submitted for this present)");
@@ -2900,7 +2921,7 @@ pub(crate) fn prepare_present(
         }
     }
     Some(PresentToken {
-        frame_token: token,
+        frame_id,
         next_frame_id,
         fg_enabled: false,
         viewport: 0,
@@ -2908,15 +2929,24 @@ pub(crate) fn prepare_present(
 }
 
 /// Emits `RenderSubmitEnd` + `PresentStart` right before `SwapChain::Present`.
+/// Re-acquires the Streamline frame token for `tok.frame_id` so `sl.interposer`'s
+/// active frame handle always matches `tok.frame_id` when `Present()` runs.
 pub(crate) fn before_present_call(tok: Option<&PresentToken>) {
     let (Some(rt), Some(tok)) = (RUNTIME.get(), tok) else {
         return;
     };
+    let mut token: *mut c_void = null_mut();
+    // SAFETY: valid token out ptr and current presenting frame ID.
+    if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &tok.frame_id) } != SL_OK
+        || token.is_null()
+    {
+        return;
+    }
     if let Some(mark) = rt.fns.get().and_then(|f| f.pcl_set_marker) {
-        // SAFETY: live frame token.
+        // SAFETY: live frame token just re-fetched for `tok.frame_id`.
         unsafe {
-            let _ = mark(PCL_RENDER_SUBMIT_END, tok.frame_token);
-            let _ = mark(PCL_PRESENT_START, tok.frame_token);
+            let _ = mark(PCL_RENDER_SUBMIT_END, token);
+            let _ = mark(PCL_PRESENT_START, token);
         }
     }
 }
@@ -2933,18 +2963,26 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
         return 1;
     };
     if let Some(mark) = fns.pcl_set_marker {
-        // SAFETY: live frame token.
-        let _ = unsafe { mark(PCL_PRESENT_END, tok.frame_token) };
+        let mut token: *mut c_void = null_mut();
+        // SAFETY: re-acquire `tok.frame_id`'s live token before `PCL_PRESENT_END`.
+        if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &tok.frame_id) } == SL_OK
+            && !token.is_null()
+        {
+            let _ = unsafe { mark(PCL_PRESENT_END, token) };
+        }
     }
 
     let mut presented = 1u32;
+    let mut last_status = 0u32;
     if tok.fg_enabled
         && let Some(get_state) = fns.dlssg_get_state
     {
         let vp = ViewportHandle::new(tok.viewport);
         let mut st = DlssgState::zeroed();
         // SAFETY: called on presenting thread without `eRequestVRAMEstimate`.
-        if unsafe { get_state(&vp, &mut st, null()) } == SL_OK {
+        let st_res = unsafe { get_state(&vp, &mut st, null()) };
+        if sl_ok_or_vram_warn(st_res) {
+            last_status = st.status;
             if st.status != 0 {
                 tracing::warn!(
                     status = format_args!("{:#x}", st.status),
@@ -2952,6 +2990,7 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
                     "NVIDIA DLSS-G reported invalid runtime status; disabling FG to prevent overlay errors"
                 );
                 rt.dlssg_faulted.store(true, Ordering::Release);
+                rt.fg_armed.store(false, Ordering::Release);
                 if let Some(set_dlssg) = fns.dlssg_set_options {
                     let off = DlssgOptions::new(DLSSG_MODE_OFF, 1, 0);
                     // SAFETY: serialized on presenting thread.
@@ -2966,6 +3005,7 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
     if !present_ok && tok.fg_enabled {
         tracing::warn!("Present failed while DLSS-G active; disabling FG");
         rt.dlssg_faulted.store(true, Ordering::Release);
+        rt.fg_armed.store(false, Ordering::Release);
     }
 
     rt.fg_presented_accum
@@ -2989,11 +3029,17 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
             p.one_x_streak = p.one_x_streak.saturating_add(1);
             if p.one_x_streak == 15 && !p.logged_one_x {
                 p.logged_one_x = true;
+                let (has_focus, fg_pid, my_pid) = window_has_focus();
                 tracing::warn!(
                     render = ?p.last_render,
                     dynamic_res = p.dynamic_res,
                     target = ?p.dynamic_res_target,
-                    "NVIDIA DLSS-G enabled with status=0 but presenting 1x for 15 consecutive frames"
+                    status = format_args!("{:#x}", last_status),
+                    api_error = format_args!("{:#x}", LAST_API_ERROR.load(Ordering::Relaxed)),
+                    has_focus,
+                    fg_pid,
+                    my_pid,
+                    "NVIDIA DLSS-G enabled with status=0 but presenting 1x for 15 consecutive frames (if has_focus=false, click the game window so Streamline enables FG)"
                 );
             }
         }
@@ -3022,6 +3068,42 @@ pub(crate) fn take_fg_stats() -> Option<(u64, u64)> {
     let presented = rt.fg_presented_accum.swap(0, Ordering::Relaxed);
     let real = rt.fg_real_accum.swap(0, Ordering::Relaxed);
     (real > 0 && presented > real).then_some((presented, real))
+}
+
+/// Checks whether this process owns the current Windows foreground window
+/// (matching Streamline `sl.common`'s `extra::keyboard::hasFocus()` check).
+/// Returns `(has_focus, foreground_pid, current_pid)`.
+pub(crate) fn window_has_focus() -> (bool, u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let my_pid = std::process::id();
+    // SAFETY: plain Win32 query; null HWND leaves `fg_pid == 0`.
+    let fg_pid = unsafe {
+        let wnd = GetForegroundWindow();
+        let mut pid = 0u32;
+        if !wnd.is_null() {
+            GetWindowThreadProcessId(wnd, &mut pid);
+        }
+        pid
+    };
+    (fg_pid == my_pid, fg_pid, my_pid)
+}
+
+/// True when DLSS Frame Generation is armed for gameplay (`eOn`) yet Windows
+/// foreground focus belongs to another process (so `sl.dlss_g` pauses frame
+/// generation until the user clicks the game window).
+pub(crate) fn fg_armed_without_focus() -> bool {
+    let Some(rt) = RUNTIME.get() else {
+        return false;
+    };
+    if !rt.dlssg_ready.load(Ordering::Acquire)
+        || rt.dlssg_faulted.load(Ordering::Acquire)
+        || !rt.fg_armed.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    !window_has_focus().0
 }
 
 /// Most recently observed DLSS Frame Generation multiplier (`1` when off,

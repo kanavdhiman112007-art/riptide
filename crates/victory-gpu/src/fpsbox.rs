@@ -38,7 +38,7 @@ const VRAM_UNKNOWN: u16 = 1023;
 const RING_SLOTS: usize = 8;
 
 /// Maximum character columns reserved in each pre-allocated ring buffer.
-const MAX_COLS: usize = 44;
+const MAX_COLS: usize = 48;
 
 /// Maximum text lines reserved in each pre-allocated ring buffer (2 telemetry
 /// lines + optional shader compilation line).
@@ -316,17 +316,28 @@ fn glyph(c: char) -> [u8; 7] {
 
 /// Formats the two HUD lines for `stats` using the current FG multiplier and latency.
 fn format_lines(stats: Stats) -> (String, String) {
+    let fg = crate::streamline::last_fg_multiplier();
+    let fg_unfocused = fg < 2 && crate::streamline::fg_armed_without_focus();
     format_lines_with(
         stats,
-        crate::streamline::last_fg_multiplier(),
+        fg,
+        fg_unfocused,
         LATENCY_MS.load(Ordering::Relaxed),
     )
 }
 
-fn format_lines_with(stats: Stats, fg: u32, lat_ms: u32) -> (String, String) {
+fn format_lines_with(stats: Stats, fg: u32, fg_unfocused: bool, lat_ms: u32) -> (String, String) {
     let mut line1 = if fg >= 2 {
         format!(
             "{}.{} FPS ({fg}X FG) | {}.{} MS",
+            stats.fps_tenths / 10,
+            stats.fps_tenths % 10,
+            stats.ms_tenths / 10,
+            stats.ms_tenths % 10,
+        )
+    } else if fg_unfocused {
+        format!(
+            "{}.{} FPS (FG: NO FOCUS) | {}.{} MS",
             stats.fps_tenths / 10,
             stats.fps_tenths % 10,
             stats.ms_tenths / 10,
@@ -715,7 +726,7 @@ mod tests {
             vram_used_dg: 91,
             vram_budget_dg: 94,
         };
-        let (l1, l2) = format_lines_with(full, 1, LAT_UNKNOWN);
+        let (l1, l2) = format_lines_with(full, 1, false, LAT_UNKNOWN);
         assert_eq!(l1, "7.7 FPS | 129.9 MS");
         assert_eq!(l2, "CPU 58% | GPU 84% | VRAM 9.1/9.4G");
         assert!(l1.len() <= MAX_COLS && l2.len() <= MAX_COLS);
@@ -727,12 +738,17 @@ mod tests {
                 ..full
             },
             2,
+            false,
             142,
         );
         assert_eq!(l1_fg, "28.4 FPS (2X FG) | 35.2 MS | LAT 142MS");
         assert!(l1_fg.len() <= MAX_COLS);
 
-        let (l1_lat, _) = format_lines_with(full, 1, 95);
+        let (l1_nofocus, _) = format_lines_with(full, 1, true, 95);
+        assert_eq!(l1_nofocus, "7.7 FPS (FG: NO FOCUS) | 129.9 MS | LAT 95MS");
+        assert!(l1_nofocus.len() <= MAX_COLS);
+
+        let (l1_lat, _) = format_lines_with(full, 1, false, 95);
         assert_eq!(l1_lat, "7.7 FPS | 129.9 MS | LAT 95MS");
         assert!(l1_lat.len() <= MAX_COLS);
 
@@ -749,7 +765,7 @@ mod tests {
             vram_used_dg: VRAM_UNKNOWN,
             vram_budget_dg: VRAM_UNKNOWN,
         };
-        let (l1, l2) = format_lines_with(partial, 1, LAT_UNKNOWN);
+        let (l1, l2) = format_lines_with(partial, 1, false, LAT_UNKNOWN);
         assert_eq!(l1, "30.0 FPS | 33.3 MS");
         assert_eq!(l2, "CPU -- | GPU 100% | VRAM --");
     }

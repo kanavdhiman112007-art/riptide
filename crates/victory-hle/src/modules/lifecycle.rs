@@ -664,7 +664,26 @@ pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
     let target = if window.is_null() { hwnd } else { window };
     // SAFETY: the title's window, or our stand-in for it, whose thread
     // always reads its messages, so this never waits long.
-    unsafe { wm::ShowWindow(target, command) }
+    let was = unsafe { wm::ShowWindow(target, command) };
+    // For activating show commands, also request foreground focus so the game
+    // window is active even after a long precompile when launched from a shell
+    // (required for NVIDIA Streamline DLSS-G's `hasFocus()` check).
+    let activates = matches!(
+        command,
+        wm::SW_SHOWNORMAL
+            | wm::SW_SHOWMAXIMIZED
+            | wm::SW_SHOW
+            | wm::SW_RESTORE
+            | wm::SW_SHOWDEFAULT
+    );
+    if activates && !target.is_null() {
+        // SAFETY: live window handle owned by this process.
+        unsafe {
+            wm::BringWindowToTop(target);
+            wm::SetForegroundWindow(target);
+        }
+    }
+    was
 }
 
 /// Puts our procedure in front of the title's.

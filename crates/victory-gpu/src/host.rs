@@ -984,6 +984,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(adapter) = &adapter {
+            reserve_video_memory(adapter);
+        }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1913,6 +1916,18 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Drops the oldest kept items until `self.bytes <= limit`, returning them
+    /// so the caller can release COM buffers outside the mutex.
+    fn trim_to(&mut self, limit: u64) -> Vec<(T, u64)> {
+        let mut dropped = Vec::new();
+        while self.bytes > limit && !self.kept.is_empty() {
+            let item = self.kept.remove(0);
+            self.bytes -= item.1;
+            dropped.push(item);
+        }
+        dropped
+    }
 }
 
 /// Scratch chunks no list holds.
@@ -1949,8 +1964,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+            let back = if scratch_pool() && !crate::residency::critical_commit() {
+                let limit = if crate::residency::pressured() {
+                    UPLOAD_POOL_PRESSURED_LIMIT
+                } else if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
@@ -1976,16 +1993,20 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks and pooled list upload buffers kept idle when host memory is pressured.
+/// Trims idle spare scratch chunks and pooled list upload buffers when host
+/// memory is pressured. Keeps a bounded active recycling floor (`32 MiB` per
+/// pool) under normal pressure so steady-state frames never thrash
+/// `CreateCommittedResource` + `MakeResident`; drops to `0` only on critical
+/// commit exhaustion (< 1.5 GiB or recent `E_OUTOFMEMORY`).
 fn trim_spare_chunks() {
+    let limit = if crate::residency::critical_commit() {
+        0
+    } else {
+        UPLOAD_POOL_PRESSURED_LIMIT
+    };
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            Vec::new()
-        } else {
-            spare.bytes = 0;
-            std::mem::take(&mut spare.kept)
-        }
+        spare.trim_to(limit)
     };
     if !freed.is_empty() {
         let count = freed.len() as u64;
@@ -1998,13 +2019,11 @@ fn trim_spare_chunks() {
     }
     let freed_shared: Vec<(Chunk, u64)> = {
         let mut spare = SPARE_SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.trim_to(limit)
     };
     let freed_plain: Vec<(Chunk, u64)> = {
         let mut spare = SPARE_PLAIN_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        spare.trim_to(limit)
     };
     drop(freed_shared);
     drop(freed_plain);
@@ -2015,6 +2034,7 @@ fn trim_spare_chunks() {
 const UPLOAD_POOL_MIN: u64 = 64 << 10;
 const UPLOAD_POOL_MAX_ONE: u64 = 16 << 20;
 const UPLOAD_POOL_LIMIT: u64 = 128 << 20;
+const UPLOAD_POOL_PRESSURED_LIMIT: u64 = 32 << 20;
 static SPARE_SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 static SPARE_PLAIN_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
@@ -2037,11 +2057,16 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
         return;
     }
     let mut freed = Vec::new();
-    let keep = scratch_pool() && !crate::residency::pressured();
+    let keep = scratch_pool() && !crate::residency::critical_commit();
     if !keep {
         drop(uploads);
         return;
     }
+    let limit = if crate::residency::pressured() {
+        UPLOAD_POOL_PRESSURED_LIMIT
+    } else {
+        UPLOAD_POOL_LIMIT
+    };
     let mut shared_back = Vec::new();
     let mut plain_back = Vec::new();
     for (chunk, bucket, shared) in uploads {
@@ -2057,7 +2082,7 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
     if !shared_back.is_empty() {
         let mut spare = SPARE_SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, bucket) in shared_back {
-            if let Some(drop_me) = spare.give(chunk, bucket, UPLOAD_POOL_LIMIT) {
+            if let Some(drop_me) = spare.give(chunk, bucket, limit) {
                 freed.push(drop_me);
             }
         }
@@ -2065,7 +2090,7 @@ fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
     if !plain_back.is_empty() {
         let mut spare = SPARE_PLAIN_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, bucket) in plain_back {
-            if let Some(drop_me) = spare.give(chunk, bucket, UPLOAD_POOL_LIMIT) {
+            if let Some(drop_me) = spare.give(chunk, bucket, limit) {
                 freed.push(drop_me);
             }
         }
@@ -8775,8 +8800,65 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Reserves local Dedicated VRAM for this process via
+/// `IDXGIAdapter3::SetVideoMemoryReservation` so Windows WDDM VidMm prioritizes
+/// keeping `victory.exe` resident in Dedicated VRAM and moves background apps
+/// to Shared GPU memory first (`VICTORY_VRAM_RESERVE_PCT`, default 85%, 0=off).
+fn reserve_video_memory(adapter: &IDXGIAdapter3) {
+    let pct = std::env::var("VICTORY_VRAM_RESERVE_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(85)
+        .min(100);
+    if pct == 0 {
+        return;
+    }
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain DXGI local memory info query.
+    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err()
+        || info.AvailableForReservation == 0
+    {
+        return;
+    }
+    let reserve = info.AvailableForReservation.saturating_mul(pct) / 100;
+    // SAFETY: `reserve <= info.AvailableForReservation` per DXGI contract.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, reserve) } {
+        Ok(()) => {
+            tracing::info!(
+                reserved_mib = reserve >> 20,
+                available_mib = info.AvailableForReservation >> 20,
+                budget_mib = info.Budget >> 20,
+                pct,
+                "WDDM local Dedicated VRAM reservation active (VICTORY_VRAM_RESERVE_PCT)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(%err, reserved_mib = reserve >> 20, "SetVideoMemoryReservation failed");
+        }
+    }
+}
+
+/// Checks whether the DXGI factory supports tearing presentation (`DXGI_PRESENT_ALLOW_TEARING`).
+fn supports_tearing(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allow: i32 = 0;
+    // SAFETY: `allow` is a 4-byte Win32 `BOOL` (`i32`) matching `DXGI_FEATURE_PRESENT_ALLOW_TEARING`.
+    unsafe {
+        factory5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allow).cast(),
+            size_of_val(&allow) as u32,
+        )
+    }
+    .is_ok()
+        && allow != 0
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9199,6 +9281,11 @@ impl Host {
             crate::streamline::before_resize();
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let sc_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
@@ -9206,7 +9293,7 @@ impl Host {
                     width,
                     height,
                     format,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    sc_flags,
                 )
             };
             match resized {
@@ -9432,7 +9519,12 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             crate::streamline::before_present_call(sl_token.as_ref());
-            let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let presented = p.swap_chain.Present(0, present_flags);
             let _ = crate::streamline::after_present(sl_token, presented.is_ok());
             crate::fpsbox::note_host_present(frame);
             showing.next("the frame meter");
@@ -9461,6 +9553,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = supports_tearing(&factory);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9472,6 +9565,11 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: crate::streamline::swap_chain_buffers(BUFFERS),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = crate::streamline::create_swap_chain(
@@ -9480,12 +9578,24 @@ impl Host {
                 hwnd,
                 &desc,
             )?;
+            // Bring the presenting window to foreground focus so NVIDIA Streamline
+            // (`sl.dlss_g`'s `hasFocus()` gate) enables Frame Generation immediately
+            // even when launched from a batch terminal or controlled via gamepad.
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                allow_tearing,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                allow_tearing,
                 width,
                 height,
                 format,
