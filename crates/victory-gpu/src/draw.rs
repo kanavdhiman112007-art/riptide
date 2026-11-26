@@ -39,29 +39,50 @@ struct TableGroup {
     max_dword: u32,
     entries: Vec<UsedResource>,
     indexed: Vec<RootIndexedView>,
+    half_dwords: Vec<u32>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(
+        used: &[UsedResource],
+        indexed: &[RootIndexedView],
+        half_views: &[(u8, u32)],
+    ) -> Self {
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
+            .chain(half_views.iter().map(|&(s, _)| s))
             .collect();
         slots.sort_unstable();
         slots.dedup();
         let mut groups: Vec<_> = slots
             .iter()
-            .map(|&slot| TableGroup {
-                slot,
-                has_cbv: false,
-                has_uav: false,
-                max_dword: 0,
-                entries: Vec::new(),
-                by_descriptor: Vec::new(),
-                indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+            .map(|&slot| {
+                let mut half_dwords: Vec<u32> = half_views
+                    .iter()
+                    .filter(|&&(s, _)| s == slot)
+                    .map(|&(_, at)| at)
+                    .collect();
+                half_dwords.sort_unstable();
+                half_dwords.dedup();
+                let max_dword = half_dwords.last().copied().unwrap_or(0);
+                TableGroup {
+                    slot,
+                    has_cbv: false,
+                    has_uav: false,
+                    max_dword,
+                    entries: Vec::new(),
+                    by_descriptor: Vec::new(),
+                    indexed: indexed
+                        .iter()
+                        .filter(|v| v.table_slot == slot)
+                        .copied()
+                        .collect(),
+                    half_dwords,
+                }
             })
             .collect();
         let mut direct = Vec::new();
@@ -96,6 +117,10 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
+    fn has_half_dword(&self, dword: u32) -> bool {
+        self.half_dwords.binary_search(&dword).is_ok()
+    }
+
     fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
         let index_at = |dword: u32| {
             table
@@ -104,10 +129,15 @@ impl TableGroup {
         };
         match index_at(self.max_dword) {
             Some(i) => i >= host_count,
-            None => self
-                .entries
-                .iter()
-                .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
+            None => {
+                self.entries
+                    .iter()
+                    .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count))
+                    || self
+                        .half_dwords
+                        .iter()
+                        .any(|&d| index_at(d).is_some_and(|i| i >= host_count))
+            }
         }
     }
 }
@@ -3635,7 +3665,26 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
+            let mut needs_half = false;
+            if !group.half_dwords.is_empty()
+                && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+            {
+                for &at in &group.half_dwords {
+                    let Some(view) = crate::descriptor::view(table + u64::from(at) * 4) else {
+                        continue;
+                    };
+                    if crate::descriptor::host::half_view(&view).is_some() {
+                        needs_half = true;
+                    } else if let Some(format) = crate::descriptor::host::half_inexact(&view) {
+                        once!(
+                            format,
+                            "a shader moves a buffer's 16-bit channels as integers through a view whose values the console converts: they are read and written unconverted"
+                        );
+                    }
+                }
+            }
             let needs_snapshot = group.has_cbv
+                || needs_half
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -3686,6 +3735,10 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 })
                 .collect();
+            // The descriptors the shader moves halves through are made too,
+            // and the table reaches them: they may lie past the range starts
+            // the entries give (review on #927).
+            selected.extend(group.half_dwords.iter().map(|&at| at / 8));
             selected.sort_unstable();
             selected.dedup();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
@@ -3703,6 +3756,9 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    if group.has_half_dword(k * 8) {
+                        h.add([0x4841_4c46, k, 1]);
+                    }
                 }
                 (table, n, h.0)
             };
@@ -3792,9 +3848,13 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let is_half = group.has_half_dword(k * 8);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
+                // Skip the listed fast path for half-view slots so a 16-bit
+                // float/signed buffer view is shown as its unsigned twin.
+                if !is_half
+                    && list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
@@ -3847,7 +3907,10 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        let shown = is_half
+                            .then(|| crate::descriptor::host::half_view(&view))
+                            .flatten();
+                        host.make_at(index, shown.as_ref().unwrap_or(&view));
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
