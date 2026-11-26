@@ -248,8 +248,28 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+        super::precompile::note(p);
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Queues a ray-tracing BVH builder pipeline at creation time when
+/// `VICTORY_BVH_BUILDER=1` so background workers compile all builder stages
+/// during loading instead of stalling the first 3D frame.
+pub(crate) fn early_builder(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+        super::precompile::note(p);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
