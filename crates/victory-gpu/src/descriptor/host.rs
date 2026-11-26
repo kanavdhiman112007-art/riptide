@@ -3348,6 +3348,35 @@ impl HostHeap {
         out
     }
 
+    /// True when a placed texture slot already mirrored under `key` needs to be
+    /// re-mirrored because a later unordered or renderable view upgraded the
+    /// underlying memory's `HostTexture` (or its slot is still null/neutral).
+    fn placed_needs_remake(&self, index: u32, view: &View) -> bool {
+        let View::Placed(_, resource, _) = view else {
+            return false;
+        };
+        if resource[0] == 1 {
+            return false;
+        }
+        let Some(held) = self.kept_in(index) else {
+            return true;
+        };
+        let held_raw = windows::core::Interface::as_raw(&held);
+        placed_texture(view).is_some_and(|p| {
+            let (View::Shader(r, _) | View::Unordered(r, ..)) = p else {
+                return false;
+            };
+            let r = r as crate::object::This;
+            let matches_main = crate::resource::host_copy(r)
+                .is_some_and(|copy| windows::core::Interface::as_raw(&copy.texture) == held_raw);
+            let matches_twin = crate::resource::twin_resource(r)
+                .is_some_and(|t| windows::core::Interface::as_raw(t) == held_raw)
+                || crate::resource::twin_plane_resource(r)
+                    .is_some_and(|t| windows::core::Interface::as_raw(t) == held_raw);
+            !matches_main && !matches_twin
+        })
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -3379,6 +3408,7 @@ impl HostHeap {
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
+            && !(for_draw && self.placed_needs_remake(index, &view))
         {
             return Some(view);
         }
@@ -3399,7 +3429,7 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        if shown != key || (for_draw && self.placed_needs_remake(index, &view)) {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4237,6 +4267,33 @@ fn bit_exact_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    let ok = host().is_some_and(|h| {
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            h.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        }
+        .is_ok()
+            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+    });
+    known.push((format, ok));
+    ok
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4260,7 +4317,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return false;
     }
     // Every family has more than one format, its typeless one first.
-    let typeless = family(own) == own && family(own + 1) == own;
+    let is_typeless = |f: u32| family(f) == f && family(f + 1) == f;
+    let typeless = is_typeless(own);
     if let Some(format) = format.as_deref_mut()
         && unordered
         && let Some(&(_, linear)) = crate::resource::SRGB
@@ -4270,18 +4328,20 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    if view == 0 {
+        return !typeless && (!unordered || typed_store(own));
+    }
+    if DEPTH_FORMATS.iter().any(|&(typed, _)| typed == view) || is_typeless(view) {
+        once!(unordered, view, own, "view the host does not allow");
+        return false;
+    }
     // A typed unordered view in a format the host cannot store to
     // (B5G5R5A1_UNORM on NVIDIA) removes the device when made, in the
     // texture's own format too: the slot stays null, its writes dropped.
-    // The format checked is the one the view is made in: a typed
-    // texture's own unless the requested one is castable (below).
-    let typed = if view == 0 || (!typeless && !castable.contains(&view)) { own } else { view };
-    if unordered && !(view == 0 && typeless) && !typed_store(typed) {
+    let typed = if !typeless { own } else { view };
+    if unordered && !typed_store(typed) {
         once!(view = typed, own, "an unordered view in a format the host cannot store");
         return false;
-    }
-    if view == 0 {
-        return !typeless;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -4448,6 +4508,12 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
+                if let Some(desc) = desc.as_mut()
+                    && desc.Format.0 == 0
+                    && let Some(format) = crate::resource::view_format(resource)
+                {
+                    desc.Format = DXGI_FORMAT(format as i32);
+                }
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
@@ -4520,6 +4586,12 @@ fn make_twinned(
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
+            if let Some(desc) = desc.as_mut()
+                && desc.Format.0 == 0
+                && let Some(format) = crate::resource::view_format(resource)
+            {
+                desc.Format = DXGI_FORMAT(format as i32);
+            }
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
@@ -4916,11 +4988,11 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// A view of a texture the title placed in memory itself, as a view of the
+/// resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
@@ -4928,8 +5000,13 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
-    crate::resource::want_level(texture, crate::resource::first_mip(desc));
-    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+    let view_desc = desc[..10].try_into().ok();
+    if *unordered {
+        Some(View::Unordered(texture as usize, 0, view_desc))
+    } else {
+        crate::resource::want_level(texture, crate::resource::first_mip(desc));
+        Some(View::Shader(texture as usize, view_desc))
+    }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
