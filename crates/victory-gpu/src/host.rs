@@ -2034,7 +2034,7 @@ fn trim_spare_chunks() {
 const UPLOAD_POOL_MIN: u64 = 64 << 10;
 const UPLOAD_POOL_MAX_ONE: u64 = 16 << 20;
 const UPLOAD_POOL_LIMIT: u64 = 128 << 20;
-const UPLOAD_POOL_PRESSURED_LIMIT: u64 = 32 << 20;
+const UPLOAD_POOL_PRESSURED_LIMIT: u64 = 96 << 20;
 static SPARE_SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 static SPARE_PLAIN_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 

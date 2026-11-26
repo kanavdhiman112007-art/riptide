@@ -224,12 +224,12 @@ fn gameplay_wait_budget() -> Duration {
 }
 
 /// Maximum concurrent non-screen pipeline compiler workers during active
-/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 3).clamp(3, 6)`),
-/// compiling scene-cut bursts promptly while leaving headroom for game threads.
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 4).clamp(2, 4)`),
+/// compiling scene-cut bursts promptly without competing against thin command-list threads.
 fn gameplay_worker_cap_for(asked: Option<usize>, processors: usize) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors / 3).clamp(3, 6),
+        None => (processors / 4).clamp(2, 4),
     }
 }
 
@@ -852,9 +852,9 @@ mod tests {
 
     #[test]
     fn gameplay_pipeline_policy_bounds_workers_and_frame_wait() {
-        assert_eq!(gameplay_worker_cap_for(None, 8), 3);
-        assert_eq!(gameplay_worker_cap_for(None, 16), 5);
-        assert_eq!(gameplay_worker_cap_for(None, 32), 6);
+        assert_eq!(gameplay_worker_cap_for(None, 8), 2);
+        assert_eq!(gameplay_worker_cap_for(None, 16), 4);
+        assert_eq!(gameplay_worker_cap_for(None, 32), 4);
         assert_eq!(gameplay_worker_cap_for(Some(0), 16), 1);
         assert_eq!(gameplay_worker_cap_for(Some(6), 16), 6);
 

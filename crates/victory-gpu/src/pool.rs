@@ -30,8 +30,12 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The same while the card has room ([`room`]): 4 GiB of them on >= 16 GiB
+/// cards, capped to 512 MiB on 12 GiB cards so empty texture heaps never push
+/// DXGI/Streamline past Dedicated VRAM budget into WDDM PCIe paging.
 const SPARE_KEPT: usize = 64;
+const SPARE_KEPT_12G: usize = 8;
+const CARD_14_GIB: u64 = 14 << 30;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -39,8 +43,8 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
+/// [`SPARE_KEPT`] below 85 % on >= 16 GiB cards (or [`SPARE_KEPT_12G`] below
+/// 78 % on <= 14 GiB cards), else [`SPARE`]. Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
@@ -55,7 +59,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            2
         } else {
             limit
         };
@@ -64,7 +68,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    const ONE_GIB: u64 = 1 << 30;
     match memory {
+        Some([budget, used, ..]) if keep && (ONE_GIB..=CARD_14_GIB).contains(&budget) => {
+            if u128::from(used) * 100 < u128::from(budget) * 78 {
+                SPARE_KEPT_12G
+            } else {
+                SPARE
+            }
+        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
@@ -603,6 +615,12 @@ mod tests {
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+        // 12 GiB cards cap idle blocks at 512 MiB and reclaim earlier (78%).
+        let b12 = 12_000_000_000u64;
+        assert_eq!(spares(Some([b12, b12 * 77 / 100, 0, 0]), true), SPARE_KEPT_12G);
+        assert_eq!(spares(Some([b12, b12 * 78 / 100, 0, 0]), true), SPARE);
+        let b16 = 16_000_000_000u64;
+        assert_eq!(spares(Some([b16, b16 * 84 / 100, 0, 0]), true), SPARE_KEPT);
     }
 
     #[test]

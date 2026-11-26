@@ -49,7 +49,6 @@ const BUFFER_EXPOSURE: u32 = 13;
 const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
 const BUFFER_TRANSPARENCY_HINT: u32 = 27;
 const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
-const BUFFER_BACKBUFFER: u32 = 53;
 
 // ResourceLifecycle (`sl_core_types.h`).
 const LIFECYCLE_ONLY_VALID_NOW: u32 = 0;
@@ -853,6 +852,9 @@ pub struct Config {
     pub verbose_log: bool,
 }
 
+const EVAL_FRAME_ID_BASE: u32 = 0x4000_0000;
+const EVAL_FRAME_ID_MASK: u32 = 0x3FFF_FFFF;
+
 struct Runtime {
     api: CoreApi,
     cfg: Config,
@@ -866,11 +868,13 @@ struct Runtime {
     dlssg_faulted: AtomicBool,
     reflex_ready: AtomicBool,
     dlssg_max_gen: AtomicU32,
-    /// Shared Streamline frame-ID space anchored by the presenting thread so
-    /// `evaluate_dlss` (`vp = 1`) and `prepare_present` (`vp = 0`) never pass
-    /// competing frame-ID sequences into `sl.interposer`'s 6-slot token ring.
-    current_present_frame_id: AtomicU32,
-    /// Whether `slDLSSGSetOptions(eOn)` is currently armed for 3D gameplay.
+    /// Strictly monotonic per-dispatch frame ID for `evaluate_dlss` (`vp = 1`),
+    /// kept in `0x4000_0000..=0x7FFF_FFFF` so async worker threads recording
+    /// Frame N+1 ahead of `Present` never collide with `prepare_present`'s
+    /// `1..=0x3FFF_FFFF` sequence or trigger `slSetConstants` error 27.
+    next_eval_frame_id: AtomicU32,
+    /// Whether DLSS-G is armed for active 3D gameplay (stays true while paused
+    /// for unfocused window so the HUD shows `(FG: NO FOCUS)`).
     fg_armed: AtomicBool,
     /// Logged once if Streamline ever returns `SL_WARN_OUT_OF_VRAM (39)`.
     logged_vram_warn: AtomicBool,
@@ -880,6 +884,11 @@ struct Runtime {
     fg_real_accum: AtomicU64,
     /// Most recent DLSS-G multiplier reported (`1` when off, `2..=4` when active).
     last_mult: AtomicU32,
+}
+
+fn next_eval_frame_id(counter: &AtomicU32) -> u32 {
+    let seq = counter.fetch_add(1, Ordering::Relaxed);
+    EVAL_FRAME_ID_BASE | (seq & EVAL_FRAME_ID_MASK)
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -1229,6 +1238,17 @@ struct EvalState {
 struct PresentState {
     latched: VecDeque<LatchedFrame>,
     fg_active: bool,
+    /// True while DLSS-G is cleanly paused because another window/monitor has focus.
+    unfocused_paused: bool,
+    /// Forces `consts.reset = SL_TRUE` on the next armed DLSS-G frame (after
+    /// focus regain, menu transition, or self-heal cycle).
+    needs_fg_reset: bool,
+    /// Runs one clean `DLSSG_MODE_OFF` frame so the following frame re-arms `eOn`.
+    force_cycle_off: bool,
+    /// Frame cooldown between focused-1x self-heal cycles.
+    recovery_cooldown: u32,
+    /// Consecutive focused frames with non-zero `DlssgState::status` or Present error.
+    status_err_streak: u32,
     last_render: [u32; 2],
     dynamic_res: bool,
     dynamic_res_target: [u32; 2],
@@ -1258,6 +1278,11 @@ static EVAL: Mutex<EvalState> = Mutex::new(EvalState {
 static PRESENT: Mutex<PresentState> = Mutex::new(PresentState {
     latched: VecDeque::new(),
     fg_active: false,
+    unfocused_paused: false,
+    needs_fg_reset: false,
+    force_cycle_off: false,
+    recovery_cooldown: 0,
+    status_err_streak: 0,
     last_render: [0; 2],
     dynamic_res: false,
     dynamic_res_target: [0; 2],
@@ -1409,7 +1434,7 @@ pub fn init_from_env(exe_dir: Option<&Path>) -> bool {
                 dlssg_faulted: AtomicBool::new(false),
                 reflex_ready: AtomicBool::new(false),
                 dlssg_max_gen: AtomicU32::new(1),
-                current_present_frame_id: AtomicU32::new(1),
+                next_eval_frame_id: AtomicU32::new(0),
                 fg_armed: AtomicBool::new(false),
                 logged_vram_warn: AtomicBool::new(false),
                 fg_presented_accum: AtomicU64::new(0),
@@ -2145,12 +2170,14 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
 
     // ---- Frame token + Common Constants + DLSS Options ----
     // Run `sl.dlss` on `viewport = d.viewport + 1` (isolated from `sl.dlss_g`'s
-    // `viewport = 0`) using the presenting thread's current monotonic frame ID
-    // so `evaluate_dlss` and `prepare_present` share one coherent Streamline
-    // frame-number space instead of stomping `sl.interposer`'s 6-slot ring.
-    let eval_frame_id = rt.current_present_frame_id.load(Ordering::Acquire).max(1);
+    // `viewport = 0`) with its own strictly monotonic disjoint frame ID so
+    // async recording threads never pass two different `Constants` structs
+    // under the same frame ID (which Streamline rejects with error 27).
+    // `before_present_call` re-acquires the presenting frame's token right
+    // before `Present()` so `sl.interposer`'s active handle always matches.
+    let eval_frame_id = next_eval_frame_id(&rt.next_eval_frame_id);
     let mut token: *mut c_void = null_mut();
-    // SAFETY: valid out pointer and shared monotonic frame index.
+    // SAFETY: valid out pointer and strictly unique monotonic eval frame index.
     let tok_res = unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &eval_frame_id) };
     if tok_res != SL_OK || token.is_null() {
         return Err(format!("slGetNewFrameToken failed ({tok_res})"));
@@ -2516,6 +2543,10 @@ pub(crate) fn before_resize() {
     }
     let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     p.fg_active = false;
+    p.unfocused_paused = false;
+    p.needs_fg_reset = true;
+    p.force_cycle_off = false;
+    p.status_err_streak = 0;
     rt.fg_armed.store(false, Ordering::Release);
     p.latched.clear();
     p.hudless_scratch = None;
@@ -2524,12 +2555,14 @@ pub(crate) fn before_resize() {
 
 fn clear_global_tags(rt: &Runtime, vp: &ViewportHandle) {
     let empty = Extent::default();
+    // Omit `BUFFER_BACKBUFFER`: full-screen clients never tag it (DLSS-G Guide
+    // Section 5.0), and passing a null backbuffer tag with 0x0 extent triggers
+    // `present.cpp:421[sanitizeResourceExtent]` warnings.
     let tags = [
         ResourceTag::new(null_mut(), BUFFER_DEPTH, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
         ResourceTag::new(null_mut(), BUFFER_MOTION_VECTORS, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
         ResourceTag::new(null_mut(), BUFFER_HUDLESS_COLOR, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
         ResourceTag::new(null_mut(), BUFFER_UI_COLOR_AND_ALPHA, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
-        ResourceTag::new(null_mut(), BUFFER_BACKBUFFER, LIFECYCLE_VALID_UNTIL_PRESENT, empty),
     ];
     // SAFETY: null resource tags require no command list.
     let _ = unsafe { (rt.api.sl_set_tag)(vp, tags.as_ptr(), tags.len() as u32, null_mut()) };
@@ -2648,14 +2681,19 @@ pub(crate) fn prepare_present(
     let fg_can_run = rt.dlssg_ready.load(Ordering::Acquire)
         && !rt.dlssg_faulted.load(Ordering::Acquire)
         && rt.cfg.fg_multiplier >= 2;
+    let (has_focus, fg_pid, my_pid) = window_has_focus();
+    p.recovery_cooldown = p.recovery_cooldown.saturating_sub(1);
 
-    // Strictly monotonic present-thread frame ID matching the previous frame's
-    // `slReflexSleep(next_frame_id)` call.
-    let frame_id = p.next_frame_id.max(1);
-    let next_frame_id = frame_id.wrapping_add(1).max(1);
+    // Strictly monotonic present-thread frame ID (`1..=0x3FFF_FFFF`, disjoint
+    // from `evaluate_dlss`'s `0x4000_0000..=0x7FFF_FFFF`), matching the previous
+    // frame's `slReflexSleep(next_frame_id)` call.
+    let frame_id = p.next_frame_id.clamp(1, EVAL_FRAME_ID_MASK);
+    let next_frame_id = if frame_id >= EVAL_FRAME_ID_MASK {
+        1
+    } else {
+        frame_id + 1
+    };
     p.next_frame_id = next_frame_id;
-    rt.current_present_frame_id
-        .store(next_frame_id, Ordering::Release);
 
     let mut token: *mut c_void = null_mut();
     // SAFETY: valid token out ptr and strictly monotonic present frame index.
@@ -2667,7 +2705,61 @@ pub(crate) fn prepare_present(
 
     let vp = ViewportHandle::new(0);
 
-    if let Some(frame) = latched {
+    if let Some(mut frame) = latched {
+        // When another monitor/app owns foreground focus (e.g. texting on a
+        // second display), cleanly pause DLSS-G with `RETAIN_RESOURCES` instead
+        // of pumping `eOn` while unfocused. As soon as the user clicks back
+        // into the game window, the next frame transitions `eOff -> eOn` with
+        // `consts.reset = SL_TRUE` so 2x Frame Generation reliably resumes.
+        if fg_can_run && (!has_focus || p.force_cycle_off) {
+            let cycling = has_focus && p.force_cycle_off;
+            p.force_cycle_off = false;
+            if p.fg_active || cycling {
+                clear_global_tags(rt, &vp);
+                if let Some(set_dlssg) = fns.dlssg_set_options {
+                    let opts = DlssgOptions::new(DLSSG_MODE_OFF, 1, DLSSG_FLAG_RETAIN_RESOURCES);
+                    // SAFETY: serialized before `Present`.
+                    let _ = unsafe { set_dlssg(&vp, &opts) };
+                }
+                p.fg_active = false;
+                p.needs_fg_reset = true;
+                p.one_x_streak = 0;
+                p.logged_one_x = false;
+                if !has_focus {
+                    p.unfocused_paused = true;
+                    p.status_err_streak = 0;
+                    tracing::info!(
+                        fg_pid,
+                        my_pid,
+                        "NVIDIA DLSS-G paused (window unfocused; will auto-resume on focus)"
+                    );
+                }
+            }
+            // Keep `fg_armed = true` while unfocused during 3D gameplay so the
+            // HUD displays `(FG: NO FOCUS)` until focus returns.
+            rt.fg_armed.store(!has_focus, Ordering::Release);
+            // SAFETY: valid constants, frame token, and viewport.
+            let _ = unsafe { (rt.api.sl_set_constants)(&frame.consts, token, &vp) };
+            if let Some(mark) = fns.pcl_set_marker {
+                // SAFETY: live frame token.
+                unsafe {
+                    let _ = mark(PCL_SIMULATION_START, token);
+                    let _ = mark(PCL_SIMULATION_END, token);
+                    let _ = mark(PCL_RENDER_SUBMIT_START, token);
+                }
+            }
+            return Some(PresentToken {
+                frame_id,
+                next_frame_id,
+                fg_enabled: false,
+                viewport: 0,
+            });
+        }
+
+        if p.needs_fg_reset {
+            frame.consts.reset = SL_TRUE;
+            p.needs_fg_reset = false;
+        }
         // Publish common constants for `vp = 0` on this exact `present_token` so
         // `sl.dlss_g` always sees the matching normalized camera/MV constants.
         // SAFETY: valid constants, frame token, and viewport.
@@ -2850,11 +2942,12 @@ pub(crate) fn prepare_present(
             }
             if sl_ok_or_vram_warn(res) {
                 let was_active = p.fg_active;
+                let was_unfocused = p.unfocused_paused;
                 p.fg_active = true;
+                p.unfocused_paused = false;
                 rt.fg_armed.store(true, Ordering::Release);
                 if !p.logged_active {
                     p.logged_active = true;
-                    let (has_focus, fg_pid, my_pid) = window_has_focus();
                     tracing::info!(
                         multiplier = num_gen + 1,
                         hudless = r_hudless.is_some(),
@@ -2868,6 +2961,13 @@ pub(crate) fn prepare_present(
                         fg_pid,
                         my_pid,
                         "NVIDIA DLSS 4 Multi-Frame Generation ACTIVE"
+                    );
+                } else if !was_active && was_unfocused {
+                    tracing::info!(
+                        multiplier = num_gen + 1,
+                        render = ?frame.render_size,
+                        dynamic_res = p.dynamic_res,
+                        "NVIDIA DLSS-G resumed (window focus restored)"
                     );
                 } else if !was_active && p.transition_logs < 16 {
                     p.transition_logs += 1;
@@ -2897,6 +2997,8 @@ pub(crate) fn prepare_present(
 
     // No 3D upscale ran for this frame (loading / intro video / menu):
     // disable DLSS-G cleanly while retaining resources, and clear global tags.
+    p.unfocused_paused = false;
+    rt.fg_armed.store(false, Ordering::Release);
     if p.fg_active {
         clear_global_tags(rt, &vp);
         if let Some(set_dlssg) = fns.dlssg_set_options {
@@ -2905,7 +3007,7 @@ pub(crate) fn prepare_present(
             let _ = unsafe { set_dlssg(&vp, &opts) };
         }
         p.fg_active = false;
-        rt.fg_armed.store(false, Ordering::Release);
+        p.needs_fg_reset = true;
         if p.transition_logs < 16 {
             p.transition_logs += 1;
             tracing::info!("NVIDIA DLSS-G paused (no 3D upscale submitted for this present)");
@@ -2974,6 +3076,7 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
 
     let mut presented = 1u32;
     let mut last_status = 0u32;
+    let mut status_fault = false;
     if tok.fg_enabled
         && let Some(get_state) = fns.dlssg_get_state
     {
@@ -2984,66 +3087,108 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
         if sl_ok_or_vram_warn(st_res) {
             last_status = st.status;
             if st.status != 0 {
-                tracing::warn!(
-                    status = format_args!("{:#x}", st.status),
-                    api_error = format_args!("{:#x}", LAST_API_ERROR.swap(0, Ordering::Relaxed)),
-                    "NVIDIA DLSS-G reported invalid runtime status; disabling FG to prevent overlay errors"
-                );
-                rt.dlssg_faulted.store(true, Ordering::Release);
-                rt.fg_armed.store(false, Ordering::Release);
-                if let Some(set_dlssg) = fns.dlssg_set_options {
-                    let off = DlssgOptions::new(DLSSG_MODE_OFF, 1, 0);
-                    // SAFETY: serialized on presenting thread.
-                    let _ = unsafe { set_dlssg(&vp, &off) };
-                }
-                clear_global_tags(rt, &vp);
+                status_fault = true;
             } else if st.num_frames_actually_presented > 0 {
                 presented = st.num_frames_actually_presented;
             }
         }
     }
-    if !present_ok && tok.fg_enabled {
-        tracing::warn!("Present failed while DLSS-G active; disabling FG");
-        rt.dlssg_faulted.store(true, Ordering::Release);
-        rt.fg_armed.store(false, Ordering::Release);
+
+    if tok.fg_enabled {
+        let (has_focus, fg_pid, my_pid) = window_has_focus();
+        let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        if status_fault || !present_ok {
+            if !has_focus {
+                // Transient status/occlusion while focus left the window: pause
+                // cleanly on next frame rather than permanently faulting FG.
+                p.force_cycle_off = true;
+                p.needs_fg_reset = true;
+                p.status_err_streak = 0;
+            } else {
+                p.status_err_streak = p.status_err_streak.saturating_add(1);
+                if p.status_err_streak >= 3 {
+                    tracing::warn!(
+                        status = format_args!("{:#x}", last_status),
+                        present_ok,
+                        api_error = format_args!("{:#x}", LAST_API_ERROR.swap(0, Ordering::Relaxed)),
+                        "NVIDIA DLSS-G reported persistent runtime fault while focused; disabling FG"
+                    );
+                    rt.dlssg_faulted.store(true, Ordering::Release);
+                    rt.fg_armed.store(false, Ordering::Release);
+                    p.fg_active = false;
+                    let vp = ViewportHandle::new(tok.viewport);
+                    if let Some(set_dlssg) = fns.dlssg_set_options {
+                        let off = DlssgOptions::new(DLSSG_MODE_OFF, 1, 0);
+                        // SAFETY: serialized on presenting thread.
+                        let _ = unsafe { set_dlssg(&vp, &off) };
+                    }
+                    clear_global_tags(rt, &vp);
+                } else {
+                    tracing::warn!(
+                        streak = p.status_err_streak,
+                        status = format_args!("{:#x}", last_status),
+                        present_ok,
+                        "NVIDIA DLSS-G transient runtime status; cycling eOff -> eOn"
+                    );
+                    p.force_cycle_off = true;
+                    p.needs_fg_reset = true;
+                }
+            }
+        } else {
+            p.status_err_streak = 0;
+            if presented >= 2 {
+                if p.logged_one_x {
+                    tracing::info!(
+                        presented,
+                        after_frames = p.one_x_streak,
+                        "NVIDIA DLSS-G generating frames again"
+                    );
+                }
+                p.one_x_streak = 0;
+                p.logged_one_x = false;
+            } else if !has_focus {
+                p.one_x_streak = 0;
+            } else {
+                p.one_x_streak = p.one_x_streak.saturating_add(1);
+                if p.one_x_streak == 15 {
+                    if p.recovery_cooldown == 0 {
+                        p.force_cycle_off = true;
+                        p.recovery_cooldown = 90;
+                        p.one_x_streak = 0;
+                        tracing::warn!(
+                            render = ?p.last_render,
+                            dynamic_res = p.dynamic_res,
+                            target = ?p.dynamic_res_target,
+                            status = format_args!("{:#x}", last_status),
+                            api_error = format_args!("{:#x}", LAST_API_ERROR.load(Ordering::Relaxed)),
+                            has_focus,
+                            fg_pid,
+                            my_pid,
+                            "NVIDIA DLSS-G enabled while focused (status=0) but presenting 1x for 15 frames; cycling eOff -> eOn to resume"
+                        );
+                    } else if !p.logged_one_x {
+                        p.logged_one_x = true;
+                        tracing::warn!(
+                            render = ?p.last_render,
+                            dynamic_res = p.dynamic_res,
+                            target = ?p.dynamic_res_target,
+                            status = format_args!("{:#x}", last_status),
+                            api_error = format_args!("{:#x}", LAST_API_ERROR.load(Ordering::Relaxed)),
+                            has_focus,
+                            fg_pid,
+                            my_pid,
+                            "NVIDIA DLSS-G enabled while focused (status=0) but presenting 1x for 15 consecutive frames"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     rt.fg_presented_accum
         .fetch_add(u64::from(presented), Ordering::Relaxed);
     rt.fg_real_accum.fetch_add(1, Ordering::Relaxed);
     rt.last_mult.store(presented, Ordering::Relaxed);
-
-    if tok.fg_enabled {
-        let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-        if presented >= 2 {
-            if p.logged_one_x {
-                tracing::info!(
-                    presented,
-                    after_frames = p.one_x_streak,
-                    "NVIDIA DLSS-G generating frames again"
-                );
-            }
-            p.one_x_streak = 0;
-            p.logged_one_x = false;
-        } else {
-            p.one_x_streak = p.one_x_streak.saturating_add(1);
-            if p.one_x_streak == 15 && !p.logged_one_x {
-                p.logged_one_x = true;
-                let (has_focus, fg_pid, my_pid) = window_has_focus();
-                tracing::warn!(
-                    render = ?p.last_render,
-                    dynamic_res = p.dynamic_res,
-                    target = ?p.dynamic_res_target,
-                    status = format_args!("{:#x}", last_status),
-                    api_error = format_args!("{:#x}", LAST_API_ERROR.load(Ordering::Relaxed)),
-                    has_focus,
-                    fg_pid,
-                    my_pid,
-                    "NVIDIA DLSS-G enabled with status=0 but presenting 1x for 15 consecutive frames (if has_focus=false, click the game window so Streamline enables FG)"
-                );
-            }
-        }
-    }
 
     if let Some(sleep) = fns.reflex_sleep {
         let mut next_tok: *mut c_void = null_mut();
@@ -3206,6 +3351,20 @@ mod tests {
         // Recovery to [1280, 720]: target stays fixed per DLSS-G Section 11.
         assert!(!resolve_dynamic_res(&mut last, [1280, 720], &mut dyn_res, &mut target));
         assert_eq!(target, [1280, 720]);
+    }
+
+    #[test]
+    fn eval_frame_ids_are_strictly_unique_and_disjoint_from_present_ids() {
+        let counter = AtomicU32::new(0);
+        let a = next_eval_frame_id(&counter);
+        let b = next_eval_frame_id(&counter);
+        assert_eq!(a, EVAL_FRAME_ID_BASE);
+        assert_eq!(b, EVAL_FRAME_ID_BASE + 1);
+        assert!(a > EVAL_FRAME_ID_MASK && b > EVAL_FRAME_ID_MASK);
+        // Wrapping at the top of the high range stays strictly inside the disjoint space.
+        let wrap = AtomicU32::new(EVAL_FRAME_ID_MASK);
+        assert_eq!(next_eval_frame_id(&wrap), EVAL_FRAME_ID_BASE | EVAL_FRAME_ID_MASK);
+        assert_eq!(next_eval_frame_id(&wrap), EVAL_FRAME_ID_BASE);
     }
 
     #[test]
