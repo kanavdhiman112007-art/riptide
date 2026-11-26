@@ -182,7 +182,7 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, during initial loading.
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -193,6 +193,90 @@ fn wait_budget() -> Duration {
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
+}
+
+/// Draw count threshold above which the title is considered past initial
+/// loading and in active 3D gameplay (~30 world frames).
+const GAMEPLAY_DRAWS: u64 = 100_000;
+
+/// Whether smooth gameplay pipeline scheduling is enabled
+/// (`VICTORY_PIPELINE_GAMEPLAY_SMOOTH=0` disables it).
+fn gameplay_smooth_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PIPELINE_GAMEPLAY_SMOOTH").is_none_or(|v| v != "0")
+    })
+}
+
+/// Waiting allowed per non-screen, non-scene-input pipeline during active
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WAIT_MS`, default 4 ms). Prevents
+/// 500 ms frame freezes when entering new areas while still catching cached
+/// pipelines on their first frame.
+fn gameplay_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_GAMEPLAY_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Maximum concurrent non-screen pipeline compiler workers during active
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 5).clamp(2, 4)`),
+/// keeping the CPU responsive for game threads, thin list workers, and async submit.
+fn gameplay_worker_cap_for(asked: Option<usize>, processors: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 64),
+        None => (processors / 5).clamp(2, 4),
+    }
+}
+
+fn gameplay_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        gameplay_worker_cap_for(
+            std::env::var("VICTORY_PIPELINE_GAMEPLAY_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            cpus,
+        )
+    })
+}
+
+/// Returns `true` once the title has rendered enough world draws to be past
+/// initial loading and into active 3D gameplay.
+fn in_gameplay() -> bool {
+    if !gameplay_smooth_enabled() {
+        return false;
+    }
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if ACTIVE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if crate::draw::drawn() >= GAMEPLAY_DRAWS {
+        if !ACTIVE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                gameplay_wait_ms = gameplay_wait_budget().as_millis() as u64,
+                gameplay_workers = gameplay_worker_cap(),
+                "pipeline compilation switched to smooth gameplay mode (non-blocking area shaders + low-priority background workers)"
+            );
+        }
+        return true;
+    }
+    false
+}
+
+fn effective_wait_budget(screen: bool, scene_input: bool, gameplay: bool) -> Duration {
+    if screen {
+        screen_budget()
+    } else if gameplay && !scene_input {
+        gameplay_wait_budget().min(wait_budget())
+    } else {
+        wait_budget()
+    }
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -302,7 +386,7 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = effective_wait_budget(screen, p.scene_input, in_gameplay());
     if budget.is_zero() {
         return;
     }
@@ -396,6 +480,8 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// Non-screen background workers currently compiling a pipeline.
+    making_bg: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -406,6 +492,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            making_bg: 0,
             requested: VecDeque::new(),
         }
     }
@@ -497,9 +584,18 @@ fn burst_enabled() -> bool {
 fn next(screens_only: bool, burst_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if (!burst_only || WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD)
-            && let Some(p) = queue.pop(screens_only, slow_limit())
-        {
+        let gameplay = in_gameplay();
+        let allowed = if screens_only {
+            true
+        } else if burst_only {
+            !gameplay && WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD
+        } else {
+            !gameplay || queue.making_bg < gameplay_worker_cap()
+        };
+        if allowed && let Some(p) = queue.pop(screens_only, slow_limit()) {
+            if !screens_only {
+                queue.making_bg += 1;
+            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -579,7 +675,9 @@ fn workers() -> bool {
                         loop {
                             let p = next(screens_only, burst_only);
                             if !screens_only && !burst_only && burst {
-                                let want = if WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD {
+                                let want = if !in_gameplay()
+                                    && WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD
+                                {
                                     THREAD_PRIORITY_NORMAL.0
                                 } else {
                                     base_prio
@@ -590,9 +688,14 @@ fn workers() -> bool {
                                 }
                             }
                             p.make();
-                            if p.was_slow.load(Ordering::Relaxed) {
+                            if !screens_only || p.was_slow.load(Ordering::Relaxed) {
                                 let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                                queue.slow_now -= 1;
+                                if !screens_only {
+                                    queue.making_bg -= 1;
+                                }
+                                if p.was_slow.load(Ordering::Relaxed) {
+                                    queue.slow_now -= 1;
+                                }
                                 AVAILABLE.notify_all();
                             }
                             if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -736,5 +839,25 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn gameplay_pipeline_policy_bounds_workers_and_frame_wait() {
+        assert_eq!(gameplay_worker_cap_for(None, 8), 2);
+        assert_eq!(gameplay_worker_cap_for(None, 16), 3);
+        assert_eq!(gameplay_worker_cap_for(None, 32), 4);
+        assert_eq!(gameplay_worker_cap_for(Some(0), 16), 1);
+        assert_eq!(gameplay_worker_cap_for(Some(6), 16), 6);
+
+        // During loading: normal pipelines get full wait_budget.
+        assert_eq!(effective_wait_budget(false, false, false), wait_budget());
+        // During gameplay: normal area pipelines drop to gameplay_wait_budget,
+        // while scene-input and screen passes stay protected.
+        assert_eq!(
+            effective_wait_budget(false, false, true),
+            gameplay_wait_budget().min(wait_budget())
+        );
+        assert_eq!(effective_wait_budget(false, true, true), wait_budget());
+        assert_eq!(effective_wait_budget(true, false, true), screen_budget());
     }
 }

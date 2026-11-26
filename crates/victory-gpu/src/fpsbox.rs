@@ -12,8 +12,9 @@
 //! only issue a single sub-millisecond `CopyTextureRegion`. On by default;
 //! `VICTORY_FPS_COUNTER=0` disables it.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -22,6 +23,9 @@ use windows_sys::Win32::System::Threading::GetSystemTimes;
 
 /// Sentinel for `PACKED` before the first 1-second sample arrives.
 const UNSET: u64 = u64::MAX;
+
+/// Sentinel for unavailable PC latency measurement.
+const LAT_UNKNOWN: u32 = u32::MAX;
 
 /// Encoded sentinel for unavailable CPU/GPU percentage (7-bit field).
 const PCT_UNKNOWN: u8 = 127;
@@ -34,7 +38,7 @@ const VRAM_UNKNOWN: u16 = 1023;
 const RING_SLOTS: usize = 8;
 
 /// Maximum character columns reserved in each pre-allocated ring buffer.
-const MAX_COLS: usize = 40;
+const MAX_COLS: usize = 44;
 
 /// Maximum text lines reserved in each pre-allocated ring buffer (2 telemetry
 /// lines + optional shader compilation line).
@@ -48,6 +52,88 @@ const LINE_GAP: u32 = 3;
 
 /// Latest telemetry snapshot packed losslessly into one 64-bit word.
 static PACKED: AtomicU64 = AtomicU64::new(UNSET);
+
+/// Latest 1 Hz end-to-end PC latency in whole milliseconds (`LAT_UNKNOWN` if none).
+static LATENCY_MS: AtomicU32 = AtomicU32::new(LAT_UNKNOWN);
+
+/// Monotonic process clock for frame-start -> present latency sampling.
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+static LAST_TITLE_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static FRAME_TAG: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static FRAME_START_US: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static LAT_SUM_US: AtomicU64 = AtomicU64::new(0);
+static LAT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn now_us() -> u64 {
+    let origin = *EPOCH.get_or_init(Instant::now);
+    origin.elapsed().as_micros() as u64
+}
+
+/// Records when the title finished CPU recording for `frame` and handed it to
+/// the presentation queue; the previous call's timestamp approximates when CPU
+/// work for `frame` began.
+pub(crate) fn note_title_present(frame: u64) {
+    if !on() {
+        return;
+    }
+    let now = now_us();
+    let prev = LAST_TITLE_PRESENT_US.swap(now, Ordering::Relaxed);
+    // Guard against startup / long pauses (> 5 s) skewing the first sample.
+    let start = if prev > 0 && now.saturating_sub(prev) < 5_000_000 {
+        prev
+    } else {
+        now
+    };
+    let slot = (frame as usize) & 63;
+    FRAME_START_US[slot].store(start, Ordering::Relaxed);
+    FRAME_TAG[slot].store(frame, Ordering::Release);
+}
+
+/// Records when `frame` finished `IDXGISwapChain::Present` on the host, adding
+/// its measured CPU-start-to-Present duration to the 1 Hz latency accumulator.
+pub(crate) fn note_host_present(frame: u64) {
+    if !on() {
+        return;
+    }
+    let slot = (frame as usize) & 63;
+    if FRAME_TAG[slot].load(Ordering::Acquire) != frame {
+        return;
+    }
+    let start = FRAME_START_US[slot].load(Ordering::Relaxed);
+    let dt = now_us().saturating_sub(start);
+    if dt > 0 && dt < 5_000_000 {
+        LAT_SUM_US.fetch_add(dt, Ordering::Relaxed);
+        LAT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Computes end-to-end PC latency (ms) from measured CPU-start-to-Present time,
+/// asynchronous GPU execution overlap (when `Present` returns ahead of GPU
+/// completion), and DLSS Frame Generation real-frame pacing holdback
+/// (`base_ms * (mult - 1) / mult`, i.e. `+0.5 * base_ms` for 2x FG).
+fn compute_latency_ms(
+    measured_present_ms: Option<f64>,
+    base_ms: f64,
+    gpu_busy: f64,
+    async_gpu: bool,
+    fg_mult: f64,
+) -> Option<u32> {
+    let cpu_to_present = measured_present_ms.unwrap_or(base_ms);
+    if !cpu_to_present.is_finite() || cpu_to_present <= 0.0 {
+        return None;
+    }
+    let gpu_ahead = if async_gpu && base_ms.is_finite() && base_ms > 0.0 && gpu_busy.is_finite() && gpu_busy >= 0.0 {
+        (base_ms * (gpu_busy / 100.0)).clamp(0.0, base_ms)
+    } else {
+        0.0
+    };
+    let fg_holdback = if fg_mult > 1.0 && base_ms.is_finite() && base_ms > 0.0 {
+        base_ms * ((fg_mult - 1.0) / fg_mult)
+    } else {
+        0.0
+    };
+    Some((cpu_to_present + gpu_ahead + fg_holdback).round().clamp(1.0, 9_999.0) as u32)
+}
 
 /// Previous `GetSystemTimes` sample `(idle, kernel, user)` for 1 Hz CPU %.
 static PREV_CPU: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
@@ -135,10 +221,23 @@ fn bytes_to_tenths_gib(bytes: u64) -> u16 {
     ((bytes.saturating_mul(10).saturating_add(1u64 << 29)) >> 30).min(u64::from(VRAM_UNKNOWN - 1)) as u16
 }
 
-/// Records the latest 1 Hz telemetry sample from the presenter's meter.
-pub(crate) fn record(fps: f64, ms: f64, gpu_busy: f64, video_memory: Option<[u64; 4]>) {
+/// Records the latest 1 Hz telemetry sample from the presenter's meter,
+/// returning the computed end-to-end PC latency in milliseconds (when available).
+pub(crate) fn record(
+    fps: f64,
+    ms: f64,
+    base_ms: f64,
+    fg_mult: f64,
+    async_gpu: bool,
+    gpu_busy: f64,
+    video_memory: Option<[u64; 4]>,
+) -> Option<u32> {
+    let lat_sum = LAT_SUM_US.swap(0, Ordering::Relaxed);
+    let lat_cnt = LAT_COUNT.swap(0, Ordering::Relaxed);
+    let measured_ms = (lat_cnt > 0).then(|| lat_sum as f64 / lat_cnt as f64 / 1000.0);
+    let latency = compute_latency_ms(measured_ms, base_ms, gpu_busy, async_gpu, fg_mult);
     if !on() || !fps.is_finite() || fps < 0.0 {
-        return;
+        return latency;
     }
     let fps_tenths = (fps * 10.0).round().clamp(0.0, 9_999.0) as u16;
     let ms_tenths = if ms.is_finite() && ms >= 0.0 {
@@ -166,7 +265,9 @@ pub(crate) fn record(fps: f64, ms: f64, gpu_busy: f64, video_memory: Option<[u64
         vram_used_dg,
         vram_budget_dg,
     };
+    LATENCY_MS.store(latency.unwrap_or(LAT_UNKNOWN), Ordering::Relaxed);
     PACKED.store(stats.pack(), Ordering::Relaxed);
+    latency
 }
 
 /// A glyph's seven rows, five dots each (bit 4 is the left one).
@@ -213,10 +314,17 @@ fn glyph(c: char) -> [u8; 7] {
     }
 }
 
-/// Formats the two HUD lines for `stats`.
+/// Formats the two HUD lines for `stats` using the current FG multiplier and latency.
 fn format_lines(stats: Stats) -> (String, String) {
-    let fg = crate::streamline::last_fg_multiplier();
-    let line1 = if fg >= 2 {
+    format_lines_with(
+        stats,
+        crate::streamline::last_fg_multiplier(),
+        LATENCY_MS.load(Ordering::Relaxed),
+    )
+}
+
+fn format_lines_with(stats: Stats, fg: u32, lat_ms: u32) -> (String, String) {
+    let mut line1 = if fg >= 2 {
         format!(
             "{}.{} FPS ({fg}X FG) | {}.{} MS",
             stats.fps_tenths / 10,
@@ -233,6 +341,10 @@ fn format_lines(stats: Stats) -> (String, String) {
             stats.ms_tenths % 10,
         )
     };
+    if lat_ms < LAT_UNKNOWN {
+        use std::fmt::Write as _;
+        let _ = write!(line1, " | LAT {lat_ms}MS");
+    }
     let cpu = if stats.cpu_pct <= 100 {
         format!("{}%", stats.cpu_pct)
     } else {
@@ -437,7 +549,7 @@ struct Ring {
     active: usize,
     active_w: u32,
     active_h: u32,
-    last_key: (u64, u64, u64, u32),
+    last_key: (u64, u64, u64, u32, u32),
     last_raster: Option<std::time::Instant>,
 }
 
@@ -490,7 +602,7 @@ pub(crate) fn draw(
             active: RING_SLOTS - 1,
             active_w: 0,
             active_h: 0,
-            last_key: (UNSET, u64::MAX, u64::MAX, 0),
+            last_key: (UNSET, u64::MAX, u64::MAX, 0, LAT_UNKNOWN),
             last_raster: None,
         });
     }
@@ -498,10 +610,12 @@ pub(crate) fn draw(
         return;
     };
     let fg_mult = crate::streamline::last_fg_multiplier();
-    let key = (packed, waiting, if waiting > 0 { peak } else { 0 }, fg_mult);
+    let lat_ms = LATENCY_MS.load(Ordering::Relaxed);
+    let key = (packed, waiting, if waiting > 0 { peak } else { 0 }, fg_mult, lat_ms);
     let due = ring.last_key != key
         && (ring.last_key.0 != packed
             || ring.last_key.3 != fg_mult
+            || ring.last_key.4 != lat_ms
             || (waiting == 0 && ring.last_key.1 > 0)
             || ring.last_raster.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(250)));
     if due {
@@ -601,10 +715,31 @@ mod tests {
             vram_used_dg: 91,
             vram_budget_dg: 94,
         };
-        let (l1, l2) = format_lines(full);
+        let (l1, l2) = format_lines_with(full, 1, LAT_UNKNOWN);
         assert_eq!(l1, "7.7 FPS | 129.9 MS");
         assert_eq!(l2, "CPU 58% | GPU 84% | VRAM 9.1/9.4G");
         assert!(l1.len() <= MAX_COLS && l2.len() <= MAX_COLS);
+
+        let (l1_fg, _) = format_lines_with(
+            Stats {
+                fps_tenths: 284,
+                ms_tenths: 352,
+                ..full
+            },
+            2,
+            142,
+        );
+        assert_eq!(l1_fg, "28.4 FPS (2X FG) | 35.2 MS | LAT 142MS");
+        assert!(l1_fg.len() <= MAX_COLS);
+
+        let (l1_lat, _) = format_lines_with(full, 1, 95);
+        assert_eq!(l1_lat, "7.7 FPS | 129.9 MS | LAT 95MS");
+        assert!(l1_lat.len() <= MAX_COLS);
+
+        // Latency calculation: base pipeline + async GPU overlap + 2x FG holdback.
+        assert_eq!(compute_latency_ms(Some(80.0), 70.0, 50.0, true, 1.0), Some(115));
+        assert_eq!(compute_latency_ms(Some(80.0), 70.0, 50.0, true, 2.0), Some(150));
+        assert_eq!(compute_latency_ms(Some(80.0), 70.0, 50.0, false, 1.0), Some(80));
 
         let partial = Stats {
             fps_tenths: 300,
@@ -614,7 +749,7 @@ mod tests {
             vram_used_dg: VRAM_UNKNOWN,
             vram_budget_dg: VRAM_UNKNOWN,
         };
-        let (l1, l2) = format_lines(partial);
+        let (l1, l2) = format_lines_with(partial, 1, LAT_UNKNOWN);
         assert_eq!(l1, "30.0 FPS | 33.3 MS");
         assert_eq!(l2, "CPU -- | GPU 100% | VRAM --");
     }

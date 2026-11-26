@@ -85,7 +85,6 @@ const DLSSG_MODE_OFF: u32 = 0;
 const DLSSG_MODE_ON: u32 = 1;
 const DLSSG_FLAG_DYNAMIC_RES: u32 = 1 << 1;
 const DLSSG_FLAG_RETAIN_RESOURCES: u32 = 1 << 3;
-const DLSSG_FLAG_FULLSCREEN_MENU_DETECTION: u32 = 1 << 4;
 
 // FFX create-context flags (`ffx_upscale.h`).
 const FFX_HDR: u32 = 1 << 0;
@@ -1197,6 +1196,7 @@ struct LatchedFrame {
     depth: ID3D12Resource,
     /// Private MotionVectors snapshot, always in `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`.
     motion: ID3D12Resource,
+    frame_num: u64,
     render_size: [u32; 2],
     mvec_size: [u32; 2],
     consts: Constants,
@@ -1211,6 +1211,7 @@ struct EvalState {
     fg_snaps: [FgSnapSlot; 3],
     snap_cursor: usize,
     logged_first: bool,
+    logged_snap_fail: bool,
 }
 
 struct PresentState {
@@ -1220,6 +1221,9 @@ struct PresentState {
     dynamic_res: bool,
     dynamic_res_target: [u32; 2],
     logged_active: bool,
+    transition_logs: u32,
+    one_x_streak: u32,
+    logged_one_x: bool,
     /// Strictly monotonic frame ID for the presenting thread (`sl.dlss_g`,
     /// `sl.reflex`, `sl.pcl`), matching `slReflexSleep` -> `slSetConstants` ->
     /// `PCL_*` -> `Present`.
@@ -1236,6 +1240,7 @@ static EVAL: Mutex<EvalState> = Mutex::new(EvalState {
     fg_snaps: [FgSnapSlot::new(), FgSnapSlot::new(), FgSnapSlot::new()],
     snap_cursor: 0,
     logged_first: false,
+    logged_snap_fail: false,
 });
 
 static PRESENT: Mutex<PresentState> = Mutex::new(PresentState {
@@ -1245,6 +1250,9 @@ static PRESENT: Mutex<PresentState> = Mutex::new(PresentState {
     dynamic_res: false,
     dynamic_res_target: [0; 2],
     logged_active: false,
+    transition_logs: 0,
+    one_x_streak: 0,
+    logged_one_x: false,
     next_frame_id: 1,
     hudless_scratch: None,
     ui_scratch: None,
@@ -2441,20 +2449,36 @@ pub(crate) fn evaluate_dlss(host_list: &HostList, d: DlssDispatch) -> Result<(),
             copy_into_snapshot(cmd, snap_mv, &d.motion, d.motion_state, &mv_desc);
             host_list.keep(snap_depth);
             host_list.keep(snap_mv);
+            let frame_num = crate::frame::current();
             let latched = LatchedFrame {
                 depth: snap_depth.clone(),
                 motion: snap_mv.clone(),
+                frame_num,
                 render_size: d.render_size,
                 mvec_size,
                 consts,
             };
             host_list.defer_host(move || {
                 let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-                if p.latched.len() >= 4 {
+                if p.latched.back().is_some_and(|b| b.frame_num == latched.frame_num) {
+                    p.latched.pop_back();
+                } else if p.latched.len() >= 4 {
                     p.latched.pop_front();
                 }
                 p.latched.push_back(latched.clone());
             });
+        } else {
+            let (depth_ok, mv_ok) = (slot.depth.is_some(), slot.motion.is_some());
+            if !eval.logged_snap_fail {
+                eval.logged_snap_fail = true;
+                tracing::warn!(
+                    depth_ok,
+                    mv_ok,
+                    depth = ?[dw, dh, dfmt.0 as u32],
+                    mv = ?[mw, mh, mfmt.0 as u32],
+                    "Streamline: failed to allocate DLSS-G Depth/MV snapshot texture"
+                );
+            }
         }
     }
 
@@ -2562,6 +2586,31 @@ fn prepare_plane_for_tag(
     Some((dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
 }
 
+/// Updates DLSS-G dynamic-resolution tracking from consecutive upscale render
+/// sizes. On the first resolution change, latches `target` to the larger
+/// (nominal) resolution rather than a dipped DRS frame so DLSS-G never rejects
+/// subsequent higher-resolution frames (per DLSS-G Programming Guide Section 11).
+/// Returns `true` on the frame DRS first activates.
+fn resolve_dynamic_res(
+    last_render: &mut [u32; 2],
+    cur_render: [u32; 2],
+    dynamic_res: &mut bool,
+    target: &mut [u32; 2],
+) -> bool {
+    let activated = if *last_render != [0, 0] && *last_render != cur_render && !*dynamic_res {
+        *dynamic_res = true;
+        *target = [
+            last_render[0].max(cur_render[0]),
+            last_render[1].max(cur_render[1]),
+        ];
+        true
+    } else {
+        false
+    };
+    *last_render = cur_render;
+    activated
+}
+
 /// Called inside `Host::present_planes` just before `copy.close()`.
 /// Tags Depth, MotionVectors, HUDLess world plane, and UI overlay plane for
 /// DLSS 4 Multi-Frame Generation (when a 3D upscale ran), or disables DLSS-G
@@ -2580,9 +2629,9 @@ pub(crate) fn prepare_present(
     }
 
     let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
-    // Take the most recent submitted upscale for this present.
-    let latched = p.latched.pop_back();
-    p.latched.clear();
+    // Consume submitted upscales in FIFO order so async-submit frames running
+    // ahead of `Present` pair 1:1 instead of discarding Frame N+1's latch.
+    let latched = p.latched.pop_front();
 
     let fg_can_run = rt.dlssg_ready.load(Ordering::Acquire)
         && !rt.dlssg_faulted.load(Ordering::Acquire)
@@ -2746,16 +2795,34 @@ pub(crate) fn prepare_present(
             };
 
             // Detect dynamic render resolution changes automatically, keeping
-            // `dynamicResWidth/Height` fixed once latched (per DLSS-G Section 11).
-            if p.last_render != [0, 0] && p.last_render != frame.render_size && !p.dynamic_res {
-                p.dynamic_res = true;
-                p.dynamic_res_target = frame.render_size;
+            // `dynamicResWidth/Height` fixed at the nominal (max) resolution
+            // once latched (per DLSS-G Section 11).
+            let prev_render = p.last_render;
+            let mut dyn_res = p.dynamic_res;
+            let mut dyn_target = p.dynamic_res_target;
+            if resolve_dynamic_res(
+                &mut p.last_render,
+                frame.render_size,
+                &mut dyn_res,
+                &mut dyn_target,
+            ) {
+                p.dynamic_res = dyn_res;
+                p.dynamic_res_target = dyn_target;
+                tracing::info!(
+                    prev = ?prev_render,
+                    cur = ?frame.render_size,
+                    target = ?p.dynamic_res_target,
+                    "NVIDIA DLSS-G: dynamic resolution scaling enabled"
+                );
             }
-            p.last_render = frame.render_size;
 
             let max_gen = rt.dlssg_max_gen.load(Ordering::Acquire).max(1);
             let num_gen = (rt.cfg.fg_multiplier - 1).clamp(1, max_gen);
-            let mut flags = DLSSG_FLAG_RETAIN_RESOURCES | DLSSG_FLAG_FULLSCREEN_MENU_DETECTION;
+            // Omit `DLSSG_FLAG_FULLSCREEN_MENU_DETECTION`: Series S's 4K UI overlay
+            // does not match the 1080p backbuffer (`ui_alpha=false`), so menu
+            // detection falsely suppresses FG as soon as gameplay HUD appears.
+            // True non-3D/menu frames already turn DLSS-G off via `latched == None`.
+            let mut flags = DLSSG_FLAG_RETAIN_RESOURCES;
             if p.dynamic_res {
                 flags |= DLSSG_FLAG_DYNAMIC_RES;
             }
@@ -2767,6 +2834,7 @@ pub(crate) fn prepare_present(
             // SAFETY: serialized by `Host::presenter` lock before `Present`.
             let res = unsafe { set_dlssg(&vp, &opts) };
             if res == SL_OK {
+                let was_active = p.fg_active;
                 p.fg_active = true;
                 if !p.logged_active {
                     p.logged_active = true;
@@ -2780,6 +2848,14 @@ pub(crate) fn prepare_present(
                         render = ?frame.render_size,
                         screen = ?screen,
                         "NVIDIA DLSS 4 Multi-Frame Generation ACTIVE"
+                    );
+                } else if !was_active && p.transition_logs < 16 {
+                    p.transition_logs += 1;
+                    tracing::info!(
+                        multiplier = num_gen + 1,
+                        render = ?frame.render_size,
+                        dynamic_res = p.dynamic_res,
+                        "NVIDIA DLSS-G resumed"
                     );
                 }
                 return Some(PresentToken {
@@ -2809,6 +2885,10 @@ pub(crate) fn prepare_present(
             let _ = unsafe { set_dlssg(&vp, &opts) };
         }
         p.fg_active = false;
+        if p.transition_logs < 16 {
+            p.transition_logs += 1;
+            tracing::info!("NVIDIA DLSS-G paused (no 3D upscale submitted for this present)");
+        }
     }
 
     if let Some(mark) = fns.pcl_set_marker {
@@ -2892,6 +2972,32 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
         .fetch_add(u64::from(presented), Ordering::Relaxed);
     rt.fg_real_accum.fetch_add(1, Ordering::Relaxed);
     rt.last_mult.store(presented, Ordering::Relaxed);
+
+    if tok.fg_enabled {
+        let mut p = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
+        if presented >= 2 {
+            if p.logged_one_x {
+                tracing::info!(
+                    presented,
+                    after_frames = p.one_x_streak,
+                    "NVIDIA DLSS-G generating frames again"
+                );
+            }
+            p.one_x_streak = 0;
+            p.logged_one_x = false;
+        } else {
+            p.one_x_streak = p.one_x_streak.saturating_add(1);
+            if p.one_x_streak == 15 && !p.logged_one_x {
+                p.logged_one_x = true;
+                tracing::warn!(
+                    render = ?p.last_render,
+                    dynamic_res = p.dynamic_res,
+                    target = ?p.dynamic_res_target,
+                    "NVIDIA DLSS-G enabled with status=0 but presenting 1x for 15 consecutive frames"
+                );
+            }
+        }
+    }
 
     if let Some(sleep) = fns.reflex_sleep {
         let mut next_tok: *mut c_void = null_mut();
@@ -3000,6 +3106,24 @@ mod tests {
         assert_eq!(parse_preset(None), 10);
         assert_eq!(parse_preset(Some("j")), 10);
         assert_eq!(parse_preset(Some("default")), 0);
+    }
+
+    #[test]
+    fn dynamic_res_latches_nominal_max_on_first_dip() {
+        let mut last = [0, 0];
+        let mut dyn_res = false;
+        let mut target = [0, 0];
+        assert!(!resolve_dynamic_res(&mut last, [1280, 720], &mut dyn_res, &mut target));
+        assert!(!dyn_res);
+        assert!(!resolve_dynamic_res(&mut last, [1280, 720], &mut dyn_res, &mut target));
+        assert!(!dyn_res);
+        // First DRS dip: must latch the nominal [1280, 720], not the dipped [1024, 576].
+        assert!(resolve_dynamic_res(&mut last, [1024, 576], &mut dyn_res, &mut target));
+        assert!(dyn_res);
+        assert_eq!(target, [1280, 720]);
+        // Recovery to [1280, 720]: target stays fixed per DLSS-G Section 11.
+        assert!(!resolve_dynamic_res(&mut last, [1280, 720], &mut dyn_res, &mut target));
+        assert_eq!(target, [1280, 720]);
     }
 
     #[test]

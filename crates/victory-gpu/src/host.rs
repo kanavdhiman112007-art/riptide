@@ -8872,20 +8872,31 @@ impl Meter {
         crate::queue::behind_line(frames);
         let gpu_busy = card_clock_line(frames, ms);
         let vram = host().and_then(|h| h.video_memory());
-        let (display_fps, display_ms) = match crate::streamline::take_fg_stats() {
+        let (display_fps, display_ms, fg_mult) = match crate::streamline::take_fg_stats() {
             Some((presented, real)) => {
                 let mult = presented as f64 / real as f64;
-                tracing::info!(
-                    base_fps = format_args!("{fps:.1}"),
-                    output_fps = format_args!("{:.1}", fps * mult),
-                    multiplier = format_args!("{mult:.2}x"),
-                    "NVIDIA DLSS-G output rate"
-                );
-                (fps * mult, ms / mult)
+                (fps * mult, ms / mult, mult)
             }
-            None => (fps, ms),
+            None => (fps, ms, 1.0),
         };
-        crate::fpsbox::record(display_fps, display_ms, gpu_busy, vram);
+        let latency_ms = crate::fpsbox::record(
+            display_fps,
+            display_ms,
+            ms,
+            fg_mult,
+            late_free_present(),
+            gpu_busy,
+            vram,
+        );
+        if fg_mult > 1.0 {
+            tracing::info!(
+                base_fps = format_args!("{fps:.1}"),
+                output_fps = format_args!("{display_fps:.1}"),
+                multiplier = format_args!("{fg_mult:.2}x"),
+                latency_ms = latency_ms.unwrap_or(0),
+                "NVIDIA DLSS-G output rate"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -9423,6 +9434,7 @@ impl Host {
             crate::streamline::before_present_call(sl_token.as_ref());
             let presented = p.swap_chain.Present(0, DXGI_PRESENT(0));
             let _ = crate::streamline::after_present(sl_token, presented.is_ok());
+            crate::fpsbox::note_host_present(frame);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
