@@ -348,7 +348,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Lamps and glints count, but not for everything.
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float3 now = sum / 25.0;
+    uint idx = at.y * CX + at.x;
+    float4 prev = cells[idx];
+    float a = max(dot(now, LUMA), 1e-5), b = max(dot(prev.rgb, LUMA), 1e-5);
+    float blend = (prev.a > 0.5 && max(a / b, b / a) < 4.0) ? 0.35 : 1.0;
+    cells[idx] = float4(prev.a > 0.5 ? lerp(prev.rgb, now, blend) : now, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
@@ -366,7 +371,12 @@ void keep_fine(uint3 at : SV_DispatchThreadID) {
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         sum += c / max(1.0, dot(c, LUMA) / 14.0);
     }
-    cells[FINE_AT + at.y * PX + at.x] = float4(sum * 0.25, 1.0);
+    float3 now = sum * 0.25;
+    uint idx = FINE_AT + at.y * PX + at.x;
+    float4 prev = cells[idx];
+    float a = max(dot(now, LUMA), 1e-5), b = max(dot(prev.rgb, LUMA), 1e-5);
+    float blend = (prev.a > 0.5 && max(a / b, b / a) < 4.0) ? 0.40 : 1.0;
+    cells[idx] = float4(prev.a > 0.5 ? lerp(prev.rgb, now, blend) : now, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]

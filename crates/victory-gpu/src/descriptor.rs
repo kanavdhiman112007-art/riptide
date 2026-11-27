@@ -902,16 +902,30 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if its host heap still has the identity that took the slots.
+/// Gives back dynamic slots of host heaps behind a completed list's dynamic
+/// allocations, taking `SHADER_HEAPS` once and releasing each heap under a
+/// single lock.
 #[cfg(windows)]
-pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
+pub(crate) fn release_dynamic_many(ranges: &[(usize, u64, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(id, first, n);
+    let mut batch: Vec<(u64, u32, u32)> = Vec::new();
+    let mut i = 0;
+    while i < ranges.len() {
+        let heap = ranges[i].0;
+        batch.clear();
+        while i < ranges.len() && ranges[i].0 == heap {
+            batch.push((ranges[i].1, ranges[i].2, ranges[i].3));
+            i += 1;
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_many(&batch);
+        }
     }
 }
 

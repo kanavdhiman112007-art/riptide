@@ -2339,8 +2339,12 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if guards_shared().held.range(range.clone()).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(range).collect();
     for block in blocks {
         g.held.remove(block);
         unpublish(block);
@@ -2357,7 +2361,7 @@ pub(crate) fn look_at_holes() {
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g.held.range(from..).take(g.held.len() / PARTS + 1).collect();
         FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
@@ -2938,7 +2942,7 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
+    let g = guards_shared();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
@@ -3622,7 +3626,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -3907,7 +3911,39 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    let range = at / BLOCK..end.div_ceil(BLOCK);
+    dirty_span(at, end);
+    crate::descriptor::host::remapped(at, len);
+    crate::inplace::views_gone(at, len);
+    crate::inplace::title_memory_freeing(at, len);
+    let any = {
+        let g = guards_shared();
+        PROTECTED.any(range.start, range.end)
+            || g.absent.range(range.clone()).next().is_some()
+            || g.foreign.range(range.clone()).next().is_some()
+            || g.aliased.range(range.clone()).next().is_some()
+    };
+    if !any {
+        return;
+    }
+    let mut g = guards();
+    let absent: Vec<usize> = g.absent.range(range.clone()).collect();
+    for block in absent {
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            unpublish(block);
+        }
+    }
+    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+    for block in foreign {
+        g.foreign.remove(&block);
+    }
+    let aliased: Vec<usize> = g.aliased.range(range).collect();
+    for block in aliased {
+        g.aliased.remove(block);
+    }
+    open(&g, at, end);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -3951,8 +3987,18 @@ pub fn title_memory_freed(at: usize, len: usize) {
             forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
         }
     }
-    let mut g = guards();
     let first = at / BLOCK;
+    if len != 0 {
+        let end = at.saturating_add(len).div_ceil(BLOCK);
+        let g = guards_shared();
+        if !PROTECTED.any(first, end)
+            && g.absent.range(first..end).next().is_none()
+            && g.foreign.range(first..end).next().is_none()
+        {
+            return;
+        }
+    }
+    let mut g = guards();
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;

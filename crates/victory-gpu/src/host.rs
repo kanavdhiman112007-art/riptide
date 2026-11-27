@@ -742,8 +742,8 @@ fn ensure_bury_worker() {
                 let _ = bury_drain(fin);
                 static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let total = BURY_STATS[0].load(Ordering::Relaxed);
-                if total >= 50_000 * (SAID.load(Ordering::Relaxed) + 1) {
-                    SAID.store(total / 50_000, Ordering::Relaxed);
+                if total >= 5_000_000 * (SAID.load(Ordering::Relaxed) + 1) {
+                    SAID.store(total / 5_000_000, Ordering::Relaxed);
                     tracing::info!(
                         "victory-bury async COM drops: {total} objects in {:.1} ms total (longest batch {:.1} ms)",
                         BURY_STATS[1].load(Ordering::Relaxed) as f64 / 1000.0,

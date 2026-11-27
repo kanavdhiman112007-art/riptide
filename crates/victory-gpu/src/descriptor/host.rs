@@ -180,6 +180,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Fast lock-free flag per `kept` slot: false when the slot holds `None` so
+    /// `make_null` / `kept_in` skip locking `kept[i]` on already-empty slots.
+    kept_any: Box<[std::sync::atomic::AtomicBool]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1993,6 +1996,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_any: (0..count + extra).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2078,9 +2082,85 @@ impl HostHeap {
     /// A plain point sampler at slot `index`, for sampler slots without a
     /// view.
     fn null_sampler(&self, index: u32) {
+        if let Some(t) = null_templates() {
+            let Some(host) = host() else { return };
+            // SAFETY: a slot of our sampler heap and our permanent 1-slot CPU template.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    t.sampler_handle,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                );
+            }
+            return;
+        }
         null_sampler(self.at(index));
         self.put(index);
     }
+}
+
+/// Permanent CPU-only descriptor templates (1x null Texture2D SRV, 1x null raw
+/// buffer SRV, 1x null point sampler) created once so `make_null` and
+/// `clear_twin` do a single `CopyDescriptorsSimple` instead of calling
+/// `CreateShaderResourceView` + `CopyDescriptorsSimple` thousands of times per
+/// frame.
+struct NullTemplates {
+    _views: ID3D12DescriptorHeap,
+    _samplers: ID3D12DescriptorHeap,
+    view_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    buffer_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    sampler_handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: non-shader-visible CPU descriptor heaps are immutable after init;
+// D3D12 `CopyDescriptorsSimple` reads source CPU descriptors thread-safely.
+unsafe impl Send for NullTemplates {}
+unsafe impl Sync for NullTemplates {}
+
+fn null_templates() -> Option<&'static NullTemplates> {
+    static TEMPLATES: std::sync::OnceLock<Option<NullTemplates>> = std::sync::OnceLock::new();
+    TEMPLATES
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain CPU-only descriptor heap creation and one-time view init.
+            unsafe {
+                let views: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let samplers: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let view_handle = views.GetCPUDescriptorHandleForHeapStart();
+                let buffer_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view_handle.ptr + step };
+                let sampler_handle = samplers.GetCPUDescriptorHandleForHeapStart();
+                null_view(view_handle);
+                null_buffer_view(buffer_handle);
+                null_sampler(sampler_handle);
+                Some(NullTemplates {
+                    _views: views,
+                    _samplers: samplers,
+                    view_handle,
+                    buffer_handle,
+                    sampler_handle,
+                })
+            }
+        })
+        .as_ref()
 }
 
 /// A plain point sampler at `at`.
@@ -3244,6 +3324,7 @@ impl HostHeap {
     /// when they came from this heap.
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg(test)]
     pub(crate) fn release(&self, id: u64, first: u32, n: u32) {
         if id != self.id {
             return;
@@ -3258,6 +3339,30 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+    }
+
+    /// Batched [`HostHeap::release`] taking `self.next` once for all ranges
+    /// belonging to this heap in a completed list.
+    pub(crate) fn release_many(&self, ranges: &[(u64, u32, u32)]) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_given = 0u32;
+        for &(id, first, n) in ranges {
+            if id != self.id {
+                continue;
+            }
+            let Some(at) = first.checked_sub(self.dynamic_base) else {
+                continue;
+            };
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                total_given += slots.iter().filter(|taken| **taken).count() as u32;
+                slots.fill(false);
+            }
+        }
+        if total_given != 0 {
+            self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3349,8 +3454,12 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if let Some(t) = null_templates() {
+                self.copy_from(index, t.view_handle);
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
             self.write_view_metadata(index, 0, 0);
         }
         self.clear_twin(index);
@@ -3379,8 +3488,12 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(t) = null_templates() {
+                self.copy_from(self.raw + index, t.buffer_handle);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -3400,9 +3513,15 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept_slot(index).and_then(|i| self.kept.get(i)) else {
+        let Some(i) = self.kept_slot(index) else {
             return;
         };
+        let Some(slot) = self.kept.get(i) else {
+            return;
+        };
+        if resource.is_none() && !self.kept_any[i].load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -3410,6 +3529,7 @@ impl HostHeap {
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
                 return;
             }
+            self.kept_any[i].store(resource.is_some(), std::sync::atomic::Ordering::Release);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
@@ -3421,8 +3541,12 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+        let i = self.kept_slot(index)?;
+        if !self.kept_any.get(i)?.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         self.kept
-            .get(self.kept_slot(index)?)?
+            .get(i)?
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
