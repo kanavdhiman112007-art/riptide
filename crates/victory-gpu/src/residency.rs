@@ -101,10 +101,15 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    // On Windows 11 32 GiB systems, standby cache routinely keeps `ullAvailPhys`
+    // below 1 GiB while 3-6 GiB of commit headroom remains. Only enter soft
+    // pressure when commit drops to <= 2 GiB (or both physical <= 192 MiB and
+    // commit <= 3 GiB), and exit once commit >= 3 GiB and physical >= 384 MiB
+    // (or commit >= 4 GiB).
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        commit < 3 * GIB || (physical < 384 * MIB && commit < 4 * GIB)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        commit <= 2 * GIB || (physical <= 192 * MIB && commit <= 3 * GIB)
     }
 }
 
@@ -144,11 +149,11 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
+/// True when OS commit headroom is critically low (< 1 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < GIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -184,12 +189,14 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 2 * GIB));
+        assert!(next_pressure(false, 128 * MIB, 3 * GIB));
+        assert!(!next_pressure(false, 128 * MIB, 4 * GIB));
+        assert!(!next_pressure(false, 2 * GIB, 3584 * MIB));
+        assert!(next_pressure(true, 2 * GIB, 2560 * MIB));
+        assert!(next_pressure(true, 256 * MIB, 3584 * MIB));
+        assert!(!next_pressure(true, 512 * MIB, 3584 * MIB));
+        assert!(!next_pressure(true, 256 * MIB, 4 * GIB));
     }
 
     #[test]

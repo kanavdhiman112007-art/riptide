@@ -825,15 +825,20 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns estimated GPU busy percentage (`0..=100`).
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 {
+        (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1010,6 +1015,7 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::streamline::attach_device(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1048,10 +1054,13 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
+        let queue: ID3D12CommandQueue = crate::streamline::create_presenting_queue(
+            &device,
+            &D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            },
+        )?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -1071,6 +1080,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if let Some(a) = adapter.as_ref() {
+            reserve_video_memory(a);
+        }
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -1966,6 +1978,9 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// Working-set floor kept under soft host-memory pressure so thin recording
+/// workers never thrash `CreateCommittedResource` + `MakeResident`.
+const SPARE_PRESSURED: u64 = 96 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2047,8 +2062,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+            let back = if scratch_pool() && !crate::residency::critical_commit() {
+                let limit = if crate::residency::pressured() {
+                    SPARE_PRESSURED
+                } else if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
@@ -2074,16 +2091,33 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Trims excess spare scratch chunks under host memory pressure while keeping
+/// a 96 MiB working set so workers do not thrash `MakeResident` (drains to 0
+/// only under `critical_commit`).
 fn trim_spare_chunks() {
+    let keep = if crate::residency::critical_commit() {
+        0
+    } else {
+        SPARE_PRESSURED
+    };
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
+        if spare.bytes <= keep {
             return;
         }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut out = Vec::new();
+        while spare.bytes > keep {
+            let Some((chunk, size)) = spare.kept.pop() else {
+                break;
+            };
+            spare.bytes -= size;
+            out.push((chunk, size));
+        }
+        out
     };
+    if freed.is_empty() {
+        return;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
@@ -9326,10 +9360,68 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Reserves local Dedicated VRAM for this process via
+/// `IDXGIAdapter3::SetVideoMemoryReservation` so Windows WDDM VidMm prioritizes
+/// keeping `victory.exe` resident in Dedicated VRAM and moves background apps
+/// to Shared GPU memory first (`VICTORY_VRAM_RESERVE_PCT`, default 85%, 0=off).
+fn reserve_video_memory(adapter: &IDXGIAdapter3) {
+    let pct = std::env::var("VICTORY_VRAM_RESERVE_PCT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(85)
+        .min(100);
+    if pct == 0 {
+        return;
+    }
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: valid out pointer for local VRAM segment.
+    if unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.is_err()
+        || info.AvailableForReservation == 0
+    {
+        return;
+    }
+    let reserve = info.AvailableForReservation.saturating_mul(pct) / 100;
+    // SAFETY: `reserve <= info.AvailableForReservation` per DXGI contract.
+    match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, reserve) } {
+        Ok(()) => {
+            tracing::info!(
+                reserved_mib = reserve >> 20,
+                available_mib = info.AvailableForReservation >> 20,
+                budget_mib = info.Budget >> 20,
+                pct,
+                "WDDM local Dedicated VRAM reservation active (VICTORY_VRAM_RESERVE_PCT)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(%err, reserved_mib = reserve >> 20, "SetVideoMemoryReservation failed");
+        }
+    }
+}
+
+/// Checks whether the DXGI factory supports tearing presentation (`DXGI_PRESENT_ALLOW_TEARING`).
+fn supports_tearing(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allow: i32 = 0;
+    // SAFETY: `allow` is a 4-byte Win32 `BOOL` (`i32`) matching `DXGI_FEATURE_PRESENT_ALLOW_TEARING`.
+    unsafe {
+        factory5
+            .CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut allow).cast(),
+                size_of_val(&allow) as u32,
+            )
+            .is_ok()
+            && allow != 0
+    }
+}
+
 const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9490,7 +9582,33 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
-            card_clock_line(frames, ms);
+            let gpu_busy = card_clock_line(frames, ms);
+            let vram = host().and_then(|h| h.video_memory());
+            let (display_fps, display_ms, fg_mult) = match crate::streamline::take_fg_stats() {
+                Some((presented, real)) if real > 0 => {
+                    let mult = presented as f64 / real as f64;
+                    (fps * mult, ms / mult, mult)
+                }
+                _ => (fps, ms, 1.0),
+            };
+            let latency_ms = crate::fpsbox::record(
+                display_fps,
+                display_ms,
+                ms,
+                fg_mult,
+                late(),
+                gpu_busy,
+                vram,
+            );
+            if fg_mult > 1.05 {
+                tracing::info!(
+                    base_fps = format_args!("{fps:.1}"),
+                    output_fps = format_args!("{display_fps:.1}"),
+                    multiplier = format_args!("{fg_mult:.2}x"),
+                    latency_ms = latency_ms.unwrap_or(0),
+                    "NVIDIA DLSS-G output rate"
+                );
+            }
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
@@ -9821,12 +9939,23 @@ impl Host {
             }
         }
         if (p.width, p.height, p.format) != (width, height, format) {
+            crate::streamline::before_resize();
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            let sc_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                p.swap_chain.ResizeBuffers(
+                    crate::streamline::swap_chain_buffers(BUFFERS),
+                    width,
+                    height,
+                    format,
+                    sc_flags,
+                )
             };
             match resized {
                 Ok(()) => {
@@ -9999,6 +10128,7 @@ impl Host {
             let panel_copy = p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
+            crate::fpsbox::draw(self, list, &back, (width, height, format));
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -10017,6 +10147,13 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let sl_token = crate::streamline::prepare_present(
+                copy,
+                texture,
+                state_u32,
+                overlay,
+                (width, height),
+            );
             copy.close();
             let (flown, fence) = match slot {
                 Some(i) => {
@@ -10041,7 +10178,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            crate::streamline::before_present_call(sl_token.as_ref());
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let status = p.swap_chain.Present(0, present_flags);
+            let _ = crate::streamline::after_present(sl_token, status.is_ok());
+            crate::fpsbox::note_host_present(frame);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             if status == windows::Win32::Foundation::S_OK {
@@ -10072,6 +10217,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = supports_tearing(&factory);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10081,13 +10227,25 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: crate::streamline::swap_chain_buffers(BUFFERS),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let swap_chain = crate::streamline::create_swap_chain(
+                &factory,
+                &self.queue,
+                hwnd,
+                &desc,
+            )?;
+            // Bring the presenting window to foreground focus so NVIDIA Streamline
+            // (`sl.dlss_g`'s `hasFocus()` gate) enables Frame Generation immediately
+            // even when launched from a batch terminal or controlled via gamepad.
+            let _ = SetForegroundWindow(hwnd);
             // Alt+Enter is the title window's own switch to and from full
             // screen (frameless, the swap chain stretched); DXGI's would make
             // it exclusive full screen, whose buffers nothing resizes.
@@ -10096,10 +10254,11 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, allow_tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                allow_tearing,
                 width,
                 height,
                 format,

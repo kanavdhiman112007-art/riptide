@@ -1092,6 +1092,7 @@ fn show_planes(
     let Some(host) = crate::host::host() else {
         return;
     };
+    crate::fpsbox::note_title_present(what.frame);
     let shown = host.present_planes(texture, state, overlay, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);

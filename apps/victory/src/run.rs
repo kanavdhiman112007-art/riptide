@@ -78,6 +78,12 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if victory_hle::modules::fidelityfx::init_from_env(exe_dir.as_deref()) {
+        println!("upscaler       NVIDIA Streamline DLSS 4 (amd_fidelityfx_loader_xbox.dll)");
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
