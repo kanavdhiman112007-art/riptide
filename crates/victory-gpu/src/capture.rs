@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! size.
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::path::PathBuf;
 
@@ -142,8 +143,21 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// Whether `VICTORY_CAPTURE_WORLD=sparse` (save only `listed` world frames,
+/// without every-8th or power-of-two captures that perturb FPS benchmarks).
+fn world_sparse() -> bool {
+    static SPARSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SPARSE.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD").is_some_and(|v| v == "sparse"))
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if folder().is_none() {
+        return false;
+    }
+    if world_sparse() {
+        return listed(n);
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -152,7 +166,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    n.is_power_of_two() || listed(n) || before_world || in_world
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.

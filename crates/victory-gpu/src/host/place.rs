@@ -328,11 +328,15 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone (bucket-pooled in `COMMON`
+    /// state; D3D12 decays `COPY_SOURCE` buffers back to `COMMON` after execution).
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
-        name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        let (buffer, bucket) = take_between(host, len)?;
+        if bucket != 0 {
+            self.hold_pooled_between(buffer.clone(), bucket);
+        } else {
+            self.keep(&buffer);
+        }
         Some(buffer)
     }
 }

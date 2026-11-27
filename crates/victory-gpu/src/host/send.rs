@@ -149,7 +149,10 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => {
+            note_upload_sub(6);
+            host.upload_buffer(size)?
+        }
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {

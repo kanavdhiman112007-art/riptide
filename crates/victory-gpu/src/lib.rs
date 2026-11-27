@@ -23,7 +23,7 @@ mod lightprobe;
 mod texlate;
 #[cfg(windows)]
 mod texstore;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod compose;

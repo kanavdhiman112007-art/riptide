@@ -135,12 +135,14 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
-        // The list affects output only with the explicit global opt-in.
-        if std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1")
-            && let Some(list) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY").filter(|v| !v.is_empty())
-        {
+        // The containers `VICTORY_WAVE_WIDE_ONLY` names get the wave-wide form on their own
+        // (no `VICTORY_WAVE_WIDE=1` needed), so its normalized list is part of the key
+        // whenever it names any. Only then, so the translations cached without it keep
+        // their key.
+        let only = victory_shader::emit::wave_wide_only_list();
+        if !only.is_empty() {
             bytes.extend_from_slice(b"VICTORY_WAVE_WIDE_ONLY=");
-            bytes.extend_from_slice(list.as_encoded_bytes());
+            bytes.extend_from_slice(only.join(",").as_bytes());
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
@@ -161,6 +163,14 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// The translation of `container`, with the wave-wide form on when
+/// `VICTORY_WAVE_WIDE_ONLY` names it by the hash the log names it by (the first
+/// 16 hex digits of its BLAKE3).
+fn translate_container(container: &[u8]) -> Result<HostShader, String> {
+    let wide = victory_shader::emit::wave_wide_only(&blake3::hash(container).to_hex()[..16]);
+    victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(container)).map_err(|e| e.to_string())
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -173,7 +183,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_container;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -185,7 +195,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_container;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),

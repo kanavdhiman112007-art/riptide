@@ -477,16 +477,58 @@ pub fn emit_with_retries(
     }
 }
 
-/// A nonempty list scopes the explicit wave64 fallback to shader log hashes.
-fn wave_wide_hash_matches(list: Option<&std::ffi::OsStr>, input: &[u8]) -> bool {
-    let Some(list) = list.filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let Some(list) = list.to_str() else {
-        return false;
-    };
-    let hash = blake3::hash(input).to_hex();
-    list.split(',').any(|name| name.trim().eq_ignore_ascii_case(&hash[..16]))
+thread_local! {
+    /// Wave-wide branches for the program being translated on this thread
+    /// ([`with_wave_wide`]), with `VICTORY_WAVE_WIDE` unset.
+    static WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_WAVE_WIDE_ONLY` as a list: hash prefixes trimmed, lowercased,
+/// sorted and without repeats (so equal lists give equal cache keys).
+fn parse_wave_wide_only(list: &str) -> Vec<String> {
+    let mut only: Vec<String> = list
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    only.sort_unstable();
+    only.dedup();
+    only
+}
+
+/// Whether `hash` starts with one of the prefixes in `only`.
+fn wave_wide_listed(only: &[String], hash: &str) -> bool {
+    let hash = hash.to_ascii_lowercase();
+    only.iter().any(|o| hash.starts_with(o.as_str()))
+}
+
+/// The normalized `VICTORY_WAVE_WIDE_ONLY` list ([`wave_wide_only`]), empty
+/// when unset; the shader cache keys its translations by it.
+pub fn wave_wide_only_list() -> &'static [String] {
+    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ONLY.get_or_init(|| parse_wave_wide_only(&std::env::var("VICTORY_WAVE_WIDE_ONLY").unwrap_or_default()))
+}
+
+/// Whether `VICTORY_WAVE_WIDE_ONLY=<hash prefix>,...` names the container whose hash (as a
+/// run's log names it: the first 16 hex digits of its BLAKE3) is `hash`. Those programs alone
+/// get the wave-wide form that `VICTORY_WAVE_WIDE=1` gives every program (ported from the
+/// fx/latest tree): the form is off by default because it once left a dispatch on the card
+/// until the device was reset, so it is turned on only for programs checked one by one.
+/// It needs no `VICTORY_WAVE_WIDE=1`, so every other program keeps the driver-loop route.
+/// Wave64 compute programs that a 32-lane NVIDIA host otherwise drops outright (their
+/// dispatches never run and the buffers they fill keep stale bytes: trees flickering in
+/// the prologue's yard, 2026-11-27) are named in the launcher.
+pub fn wave_wide_only(hash: &str) -> bool {
+    wave_wide_listed(wave_wide_only_list(), hash)
+}
+
+/// Runs `f` (a translation on this thread) with the wave-wide form on when `on`
+/// ([`wave_wide_only`]).
+pub fn with_wave_wide<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = WIDE_HERE.replace(on);
+    let r = f();
+    WIDE_HERE.set(before);
+    r
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -599,20 +641,38 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        // A supplied VICTORY_WAVE_WIDE_ONLY scopes the explicit opt-in to those containers.
+        // `VICTORY_WAVE_WIDE_ONLY` turns it on for the containers it names alone
+        // ([`with_wave_wide`]), with `VICTORY_WAVE_WIDE` unset.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
+        // Archived 64-lane single-wave kernels verified loop-safe (zero loops or
+        // widened branches outside any divergent loop) with live-validated wave32
+        // D3D12 PSOs on RTX. Without exact widening these fall back to half-wave
+        // APPROXIMATE lowering, corrupting 64-lane prefix sums (RTGI material
+        // bins >= 32 such as skin/SSS, mip scans) and SH probe integration.
+        // Explicit `VICTORY_WAVE_WIDE` wins.
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
             && matches!(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                    // CS_GenerateShaderBinOffsets_84edd24c_Wrapped (0 loops; 64-lane RTGI shader-bin prefix sum)
+                    | [0x91, 0x9f, 0xa8, 0xda, 0x66, 0xa6, 0xee, 0xe0, 0x3b, 0xbc, 0xa0, 0x43, 0x85, 0xf0, 0xfc, 0x36]
+                    // CS_ScanMip0..3 (0 loops each; 64-lane mip prefix scan)
+                    | [0xbb, 0x07, 0xe5, 0x1d, 0xe3, 0xb9, 0x75, 0x65, 0xcf, 0x96, 0x97, 0x66, 0xd2, 0x20, 0x23, 0xef]
+                    | [0x41, 0x94, 0x62, 0xab, 0x36, 0x35, 0x6b, 0xe3, 0xc7, 0x0b, 0xf7, 0x43, 0x68, 0x35, 0x2b, 0x04]
+                    | [0x1e, 0x35, 0x05, 0xa4, 0xe7, 0xdf, 0x61, 0x95, 0x9f, 0x14, 0xcb, 0x86, 0xf1, 0x10, 0xc9, 0x73]
+                    | [0x75, 0x40, 0x99, 0x44, 0x7d, 0x21, 0xe8, 0x24, 0x39, 0x4d, 0x18, 0xb0, 0x87, 0x2a, 0xee, 0x98]
+                    // CS_IrradianceCache_IntegrateIrradianceSH_cb05754f_Wrapped (forward branches only, fixed 6-face loop)
+                    | [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48]
+                    // CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped (widened branch B56 after all loops)
+                    | [0x2b, 0x53, 0xca, 0x68, 0x7f, 0xa9, 0xa5, 0xe8, 0x68, 0xfc, 0x60, 0x03, 0x62, 0x7b, 0xc6, 0x0e]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| {
-            v == "1"
-                && wave_wide_hash_matches(std::env::var_os("VICTORY_WAVE_WIDE_ONLY").as_deref(), c.input)
-        });
+        // (the list is also checked here, by the container's untrimmed bytes as the log hashes
+        // them, for translations not run through [`with_wave_wide`]: tools, tests)
+        let listed = || {
+            !wave_wide_only_list().is_empty() && wave_wide_only(&blake3::hash(c.input).to_hex()[..16])
+        };
+        let wide_on = wide_option.as_ref().map_or_else(|| scene_kernel || WIDE_HERE.get() || listed(), |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -1149,18 +1209,21 @@ mod tests {
     use super::parse_loop_limit;
 
     #[test]
-    fn explicit_wave_wide_list_matches_only_named_containers() {
-        use std::ffi::OsStr;
-
+    fn wave_wide_only_list_matches_only_named_containers() {
         let water = b"selected compute container";
         let other = b"another compute container";
         let hash = blake3::hash(water).to_hex();
-        let list = format!("invalid, {}", hash[..16].to_ascii_uppercase());
-        assert!(super::wave_wide_hash_matches(Some(OsStr::new(&list)), water));
-        assert!(!super::wave_wide_hash_matches(Some(OsStr::new(&list)), other));
-        assert!(!super::wave_wide_hash_matches(Some(OsStr::new("invalid")), water));
-        assert!(super::wave_wide_hash_matches(None, other));
-        assert!(super::wave_wide_hash_matches(Some(OsStr::new("")), other));
+        let other_hash = blake3::hash(other).to_hex();
+        let list = super::parse_wave_wide_only(&format!(" {} ,, {},", hash[..16].to_ascii_uppercase(), &hash[..16]));
+        assert_eq!(list, vec![hash[..16].to_string()]);
+        assert!(super::wave_wide_listed(&list, &hash[..16]));
+        assert!(!super::wave_wide_listed(&list, &other_hash[..16]));
+        assert!(super::parse_wave_wide_only("").is_empty());
+        assert!(!super::wave_wide_listed(&super::parse_wave_wide_only(""), &other_hash[..16]));
+        // The form is on for this thread's translation only while asked for.
+        assert!(!super::WIDE_HERE.get());
+        assert!(super::with_wave_wide(true, || super::WIDE_HERE.get()));
+        assert!(!super::WIDE_HERE.get());
     }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc

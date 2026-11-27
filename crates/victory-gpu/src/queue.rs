@@ -883,7 +883,6 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -954,9 +953,10 @@ extern "system" fn present(
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
     }
+    #[cfg(windows)]
+    crate::capture::frame_drew(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
-        crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);

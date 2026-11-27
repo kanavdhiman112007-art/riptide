@@ -3025,10 +3025,8 @@ impl State {
                     host.texture_slots_bake_written(frame);
                 }
                 host.texture_slots_short(frame);
-                // The slots of textures whose first level with memory (levels on
-                // demand), or whose host copy for one with more levels, changed since
-                // the last pass are made again from it; those whose new view's upload
-                // has run are made from that.
+                // Levels on demand: rebuild slots whose resident mips or host
+                // copies changed, and publish uploads that have finished.
                 host.texture_views_remade();
                 host.texture_slots_flip();
                 // And with room, the textures whose upload left a held level

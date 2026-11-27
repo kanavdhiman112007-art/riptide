@@ -695,10 +695,20 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let by_order = placed_order();
-        let chosen = plan(&does, stage(), by_order, &mut None);
+        let mut behind = None;
+        let chosen = plan(&does, stage(), by_order, &mut behind);
         if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
             match (&chosen, by_order) {
-                (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
+                (Err(BEHIND_PLACED), false) => {
+                    crate::port_rt::count(crate::port_rt::REFUSED_OFF);
+                    match behind {
+                        None => crate::port_rt::count(crate::port_rt::REFUSED_AHEAD),
+                        Some((p, i)) if steps[p].0 == steps[i].0 => {
+                            crate::port_rt::count(crate::port_rt::REFUSED_SAME_LIST)
+                        }
+                        Some(_) => crate::port_rt::count(crate::port_rt::REFUSED_CROSS_LIST),
+                    }
+                }
                 (Ok(_), true) if plan(&does, stage(), false, &mut None) == Err(BEHIND_PLACED) => {
                     crate::port_rt::count(crate::port_rt::BY_ORDER)
                 }

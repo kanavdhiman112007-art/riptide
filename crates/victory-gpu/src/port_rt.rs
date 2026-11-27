@@ -58,11 +58,22 @@ thread_local! {
     pub(crate) static PORT_RT_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether same-list fill forwarding (`HostList::forward_fill`) is on
+/// independently of `VICTORY_PORT_RT` (`VICTORY_FORWARD_FILL=0` disables it).
+pub(crate) fn forward_fill_on() -> bool {
+    if on() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORWARD_FILL").is_none_or(|v| v != "0"))
+}
+
 /// Since the last line: submissions whose copies at their place stood in the
 /// card's way only by the old rule (the order lets them through); cut behind
 /// such a copy; left to wait, as the step in its way is in the copy's own list;
-/// submissions refused for it with the switch off.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// submissions refused for it with the switch off (total, plus breakdown by
+/// ahead-of-copy / cross-list / same-list).
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(crate) const BY_ORDER: usize = 0;
 pub(crate) const CUT: usize = 1;
 pub(crate) const SAME_LIST: usize = 2;
@@ -70,6 +81,9 @@ pub(crate) const REFUSED_OFF: usize = 3;
 /// Fills that take their bytes out of the source of a copy at its place ahead
 /// of them in their list (`HostList::forward_fill`).
 pub(crate) const FORWARDED: usize = 4;
+pub(crate) const REFUSED_AHEAD: usize = 5;
+pub(crate) const REFUSED_CROSS_LIST: usize = 6;
+pub(crate) const REFUSED_SAME_LIST: usize = 7;
 
 pub(crate) fn count(what: usize) {
     COUNTS[what].fetch_add(1, Relaxed);
@@ -84,6 +98,7 @@ pub(crate) enum Seen {
     /// It writes title memory `[from, to)`, or declares a shader write there.
     Writes(usize, usize),
     /// It may write anywhere.
+    #[allow(dead_code)]
     Anything,
     /// It writes no title memory.
     Nothing,
@@ -131,14 +146,18 @@ pub(crate) fn line(frames: f64) {
     let n: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
     if on() || n.iter().any(|&v| v > 0.0) {
         tracing::info!(
-            "renderer port RT (VICTORY_PORT_RT={}) per frame: submissions with a copy at its place over what the card brings: \
+            "renderer port RT (VICTORY_PORT_RT={}, VICTORY_FORWARD_FILL={}) per frame: submissions with a copy at its place over what the card brings: \
              {:.2} let through by the order, {:.2} cut behind the copy, {:.2} left to wait (the step in the copy's own list); \
-             {:.2} refused with the switch off; {:.1} fills that take a copy's bytes out of its source",
+             {:.2} refused with the switch off (ahead {:.2}, cross-list {:.2}, same-list {:.2}); {:.1} fills that take a copy's bytes out of its source",
             u8::from(on()),
+            u8::from(forward_fill_on()),
             n[BY_ORDER],
             n[CUT],
             n[SAME_LIST],
             n[REFUSED_OFF],
+            n[REFUSED_AHEAD],
+            n[REFUSED_CROSS_LIST],
+            n[REFUSED_SAME_LIST],
             n[FORWARDED],
         );
     }

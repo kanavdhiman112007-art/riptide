@@ -100,16 +100,17 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    // On Windows 11 32 GiB systems, standby cache routinely keeps `ullAvailPhys`
-    // below 1 GiB while 3-6 GiB of commit headroom remains. Only enter soft
-    // pressure when commit drops to <= 2 GiB (or both physical <= 192 MiB and
-    // commit <= 3 GiB), and exit once commit >= 3 GiB and physical >= 384 MiB
-    // (or commit >= 4 GiB).
+fn next_pressure(was: bool, _physical: u64, commit: u64) -> bool {
+    // On Windows 11 32 GiB systems, SuperFetch / Standby Cache routinely keeps
+    // `ullAvailPhys` around 100-300 MiB even while 2.5-6 GiB of commit headroom
+    // remains free. Triggering soft pressure on low `ullAvailPhys` trims
+    // scratch/upload pools and causes severe MakeResident churn, so gate soft
+    // pressure purely on available commit with clean hysteresis (enter <= 1.5 GiB,
+    // recover >= 2.5 GiB).
     if was {
-        commit < 3 * GIB || (physical < 384 * MIB && commit < 4 * GIB)
+        commit < 2560 * MIB
     } else {
-        commit <= 2 * GIB || (physical <= 192 * MIB && commit <= 3 * GIB)
+        commit <= 1536 * MIB
     }
 }
 
@@ -189,13 +190,11 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 2 * GIB));
-        assert!(next_pressure(false, 128 * MIB, 3 * GIB));
-        assert!(!next_pressure(false, 128 * MIB, 4 * GIB));
-        assert!(!next_pressure(false, 2 * GIB, 3584 * MIB));
-        assert!(next_pressure(true, 2 * GIB, 2560 * MIB));
-        assert!(next_pressure(true, 256 * MIB, 3584 * MIB));
-        assert!(!next_pressure(true, 512 * MIB, 3584 * MIB));
+        assert!(next_pressure(false, 12 * GIB, 1536 * MIB));
+        assert!(!next_pressure(false, 128 * MIB, 2 * GIB));
+        assert!(!next_pressure(false, 128 * MIB, 3 * GIB));
+        assert!(next_pressure(true, 2 * GIB, 2048 * MIB));
+        assert!(!next_pressure(true, 128 * MIB, 2560 * MIB));
         assert!(!next_pressure(true, 256 * MIB, 4 * GIB));
     }
 

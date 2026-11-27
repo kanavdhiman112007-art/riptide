@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -41,6 +42,43 @@ const KERNEL_PAGE: usize = 4096;
 const PARTS: usize = PAGE / KERNEL_PAGE;
 /// All of them.
 const WHOLE: u16 = u16::MAX;
+
+const DIRTY_BUCKETS: usize = 4096;
+const DIRTY_SHIFT: u32 = 20;
+const DIRTY_WHOLE: usize = 64 << 20;
+static DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
+static BUCKET_DIRTY: [AtomicU64; DIRTY_BUCKETS] = [const { AtomicU64::new(0) }; DIRTY_BUCKETS];
+
+/// A unique stamp taken before a whole copy reads any title bytes.
+pub(crate) fn copy_generation() -> u64 {
+    DIRTY_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+fn dirty_span(from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let generation = copy_generation();
+    if to - from >= DIRTY_WHOLE {
+        GLOBAL_DIRTY_GEN.fetch_max(generation, Ordering::Release);
+        return;
+    }
+    for bucket in from >> DIRTY_SHIFT..=(to - 1) >> DIRTY_SHIFT {
+        BUCKET_DIRTY[bucket & (DIRTY_BUCKETS - 1)].fetch_max(generation, Ordering::Release);
+    }
+}
+
+pub(crate) fn bucket_clean_since(from: usize, to: usize, since: u64) -> bool {
+    if since == 0 || from >= to {
+        return false;
+    }
+    let first = from >> DIRTY_SHIFT;
+    let count = (((to - 1) >> DIRTY_SHIFT) - first + 1).min(DIRTY_BUCKETS);
+    (first..first + count)
+        .all(|bucket| BUCKET_DIRTY[bucket & (DIRTY_BUCKETS - 1)].load(Ordering::Acquire) <= since)
+        && GLOBAL_DIRTY_GEN.load(Ordering::Acquire) <= since
+}
 
 /// Whether the parts of a page that the kernel names are kept, and a refresh
 /// copies those (`VICTORY_PAGE_PARTS=0`: the 64 KiB page, as before).
@@ -67,6 +105,11 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        // Publish before the note changes, under the same shard lock used
+        // to certify a whole copy. A copy that reserved a generation after
+        // this bump must see the note when it certifies.
+        let start = page * PAGE;
+        dirty_span(start, start.saturating_add(PAGE));
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if parts == WHOLE || !parts_on() {
@@ -349,6 +392,11 @@ impl Journal {
     fn covers(&self, first: usize, last: usize) -> bool {
         (!self.kept_after_raw || self.ahead_mapping == changes()) && self.ahead.holds(first, last)
     }
+
+    /// Called while holding JOURNAL exclusively, after changing coverage.
+    fn publish_ahead(&self) {
+        AHEAD_INDEX.publish(&self.ahead, self.kept_after_raw.then_some(self.ahead_mapping));
+    }
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -417,6 +465,63 @@ impl Ahead {
         let end = at + self.ranges[at..].partition_point(|&(_, end)| end <= last);
         drop(self.ranges.splice(at..end, [(first, last)]));
         true
+    }
+}
+
+const FAST_AHEAD_RANGES: usize = 8192;
+
+/// A bounded atomic mirror of the current ahead ranges. Excess ranges
+/// fall back to the journal, as do reads that overlap publication.
+struct AheadIndex {
+    version: AtomicU64,
+    len: AtomicUsize,
+    mapping: AtomicU64,
+    ranges: [(AtomicUsize, AtomicUsize); FAST_AHEAD_RANGES],
+}
+
+static AHEAD_INDEX: AheadIndex = AheadIndex::new();
+
+impl AheadIndex {
+    const fn new() -> Self {
+        Self {
+            version: AtomicU64::new(0),
+            len: AtomicUsize::new(0),
+            mapping: AtomicU64::new(u64::MAX),
+            ranges: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; FAST_AHEAD_RANGES],
+        }
+    }
+
+    fn publish(&self, ahead: &Ahead, mapping: Option<u64>) {
+        let odd = self.version.fetch_add(1, Ordering::Relaxed) + 1;
+        // If a reader sees any new field, these fences ensure its final
+        // version read sees at least this odd version.
+        fence(Ordering::Release);
+        let len = ahead.ranges.len().min(self.ranges.len());
+        for ((start, end), &(first, last)) in self.ranges.iter().zip(&ahead.ranges[..len]) {
+            start.store(first, Ordering::Relaxed);
+            end.store(last, Ordering::Relaxed);
+        }
+        self.mapping
+            .store(mapping.unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.len.store(len, Ordering::Relaxed);
+        self.version.store(odd + 1, Ordering::Release);
+    }
+
+    fn covers(&self, first: usize, last: usize) -> bool {
+        let before = self.version.load(Ordering::Acquire);
+        if before % 2 != 0 {
+            return false;
+        }
+        let mapping = self.mapping.load(Ordering::Relaxed);
+        if mapping != u64::MAX && mapping != changes() {
+            return false;
+        }
+        let len = self.len.load(Ordering::Relaxed);
+        let past =
+            self.ranges[..len].partition_point(|(start, _)| start.load(Ordering::Relaxed) <= first);
+        let covered = past != 0 && self.ranges[past - 1].1.load(Ordering::Relaxed) >= last;
+        fence(Ordering::Acquire);
+        covered && before == self.version.load(Ordering::Relaxed)
     }
 }
 
@@ -841,6 +946,7 @@ fn ask_ahead_held(ranges: impl Iterator<Item = (usize, usize)>, held: bool) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.ahead = ahead;
+        j.publish_ahead();
         return;
     }
     let mut j = journal_mut();
@@ -850,6 +956,7 @@ fn ask_ahead_held(ranges: impl Iterator<Item = (usize, usize)>, held: bool) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
+    j.publish_ahead();
 }
 
 /// Renderer port #7: notes `written` (pages and their parts) as found by an
@@ -1032,6 +1139,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
+        j.publish_ahead();
     }
 }
 
@@ -1094,7 +1202,9 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool, mapping: u64) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
         let mut j = journal_mut();
-        std::mem::take(&mut j.ahead)
+        let ahead = std::mem::take(&mut j.ahead);
+        j.publish_ahead();
+        ahead
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -1143,6 +1253,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool, mapping: u64) {
         j.kept_after_raw = false;
         j.kept = !ahead.ranges.is_empty();
         j.ahead = ahead;
+        j.publish_ahead();
         return;
     }
     let mut j = journal_mut();
@@ -1155,6 +1266,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool, mapping: u64) {
     }
     j.kept = !ahead.ranges.is_empty();
     j.ahead = ahead;
+    j.publish_ahead();
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -1211,6 +1323,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         j.kept_after_raw = false;
         j.ahead.clear();
+        j.publish_ahead();
     }
 }
 
@@ -1218,6 +1331,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    dirty_span(at, at.saturating_add(len));
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1301,9 +1415,12 @@ impl RawCopyNote {
         }
         let now = next_asking();
         j.ahead_asked = now;
-        j.kept_after_raw = true;
         for page in self.first..self.last {
             j.notes.note(page, WHOLE, now);
+        }
+        if !j.kept_after_raw {
+            j.kept_after_raw = true;
+            j.publish_ahead();
         }
         true
     }
@@ -1489,6 +1606,31 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// Checks the exact per-page journal predicate for a whole-buffer copy
+/// while the shadow holds its copied lock. Coverage is checked at use:
+/// an ahead query may end, or guards may open, between copy and lookup.
+pub(crate) fn whole_copy_matches_notes(first: usize, copied: &[u64], ranged: u64) -> bool {
+    journal().notes.each(first, first + copied.len(), |page, write| {
+        write <= copied[page - first].max(ranged)
+    })
+}
+
+pub(crate) fn nothing_new_fast(start: usize, end: usize, generation: u64) -> bool {
+    if generation == 0 {
+        return false;
+    }
+    // Recording Known events uses a mutex when fault tracing is active.
+    #[cfg(feature = "diagnostics")]
+    if crate::faultbook::on() {
+        return false;
+    }
+    // Read current coverage before checking for newer dirty generations.
+    // If both checks pass, no relevant note changed before coverage was read.
+    (published(start, end) || AHEAD_INDEX.covers(start / PAGE, end.div_ceil(PAGE)))
+        && changes().is_multiple_of(2)
+        && bucket_clean_since(start, end, generation)
 }
 
 impl Tracked {
@@ -1949,6 +2091,12 @@ impl Bits {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+fn unpublish(block: usize) {
+    let start = block * BLOCK;
+    dirty_span(start, start.saturating_add(BLOCK));
+    PUBLISHED.clear(block);
+}
+
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
 /// again. Who finds none set has no guard to open and need not wait for the
@@ -2013,13 +2161,16 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    for view in shown.iter().filter(|&&view| view != 0) {
+        dirty_span(*view, view.saturating_add(BLOCK));
+    }
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
     }
     for view in shown.iter().filter(|&&view| view != 0) {
-        PUBLISHED.clear(view / BLOCK);
+        unpublish(view / BLOCK);
     }
     Beside::Done
 }
@@ -2104,7 +2255,7 @@ fn publish(pages: &[usize]) {
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
+                    unpublish(page);
                 }
             }
         }
@@ -2117,7 +2268,7 @@ fn publish(pages: &[usize]) {
             // (Put there since: whoever did clears the bit after this is
             // set, or its own bit is found here.)
             if BESIDE.any(page, page + 1) {
-                PUBLISHED.clear(page);
+                unpublish(page);
             }
         }
     }
@@ -2184,6 +2335,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    dirty_span(at, at.saturating_add(len));
     if len == 0 || !known_holes() {
         return;
     }
@@ -2191,7 +2343,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
     for block in blocks {
         g.held.remove(block);
-        PUBLISHED.clear(block);
+        unpublish(block);
     }
 }
 
@@ -2221,7 +2373,7 @@ pub(crate) fn look_at_holes() {
             // already, and forgotten.)
             let g = guards();
             if g.held.remove(block) {
-                PUBLISHED.clear(block);
+                unpublish(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::warn!(
@@ -3283,7 +3435,7 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                 if one {
                     // Before the first can be written.
                     g.clean.remove(other);
-                    PUBLISHED.clear(other);
+                    unpublish(other);
                     continue;
                 }
                 g.aliased.remove(other);
@@ -3309,7 +3461,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     for &block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
-        PUBLISHED.clear(block);
+        unpublish(block);
     }
     for &block in blocks {
         let mut old = 0;
@@ -3337,10 +3489,12 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
-    let last = at.saturating_add(len).div_ceil(BLOCK);
+    let end = at.saturating_add(len);
+    dirty_span(at, end);
+    let last = end.div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
         let g = guards_timed();
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = open(&g, at, end);
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -3363,17 +3517,19 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
-    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let end = at.saturating_add(len);
+    dirty_span(at, end);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     {
         let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
+        open(&g, at, end);
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
-                    PUBLISHED.clear(block);
+                    unpublish(block);
                 }
             }
             g.kernel.push((first, last));
@@ -3388,6 +3544,7 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        dirty_span(self.0 * BLOCK, self.1.saturating_mul(BLOCK));
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -3448,6 +3605,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     let mode = page_writes();
     let end = at.saturating_add(len);
+    dirty_span(at, end);
     if pages {
         WRITTEN[0].fetch_add(1, Relaxed);
         WRITTEN[1].fetch_add(len as u64, Relaxed);
@@ -3481,6 +3639,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         return;
     }
     let ranges = crate::inplace::views_of_section(section, offset, len);
+    for &(at, len) in &ranges {
+        dirty_span(at, at.saturating_add(len));
+    }
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
@@ -3504,6 +3665,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    dirty_span(at, at.saturating_add(len));
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -3513,7 +3675,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     // all of them told as written before the first is writable.)
     for &other in &others {
         g.clean.remove(other / BLOCK);
-        PUBLISHED.clear(other / BLOCK);
+        unpublish(other / BLOCK);
     }
     open(&g, at, at.saturating_add(len));
     for other in others {
@@ -3762,7 +3924,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
-        PUBLISHED.clear(block);
+        unpublish(block);
         PROTECTED.clear(block);
     }
 }
@@ -3773,9 +3935,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     if len != 0 {
+        dirty_span(at, at.saturating_add(len));
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+    } else {
+        // The caller is releasing the whole allocation and gave no end.
+        GLOBAL_DIRTY_GEN.fetch_max(copy_generation(), Ordering::Release);
+        if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
+            forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
+        }
     }
     let mut g = guards();
     let first = at / BLOCK;
@@ -3795,7 +3962,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
-            PUBLISHED.clear(block);
+            unpublish(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
@@ -3841,6 +4008,7 @@ fn forget_views(first: usize, last: usize) {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    dirty_span(at, at.saturating_add(len));
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -3854,7 +4022,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in absent {
         g.absent.remove(block);
         if g.held.remove(block) {
-            PUBLISHED.clear(block);
+            unpublish(block);
         }
     }
     let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
@@ -4025,6 +4193,71 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod fast_tests {
+    use super::*;
+
+    #[test]
+    fn ahead_index_requires_one_covering_query_and_a_live_mapping() {
+        let index = AheadIndex::new();
+        let ahead = Ahead::from_ranges(vec![(10, 20), (18, 30), (31, 40)]);
+        index.publish(&ahead, None);
+        for first in 9..42 {
+            for last in first + 1..43 {
+                assert_eq!(index.covers(first, last), ahead.holds(first, last));
+            }
+        }
+        index.publish(&ahead, Some(u64::MAX - 1));
+        assert!(!index.covers(10, 20));
+        index.publish(&Ahead::new(), None);
+        assert!(!index.covers(10, 20));
+    }
+
+    #[test]
+    fn ahead_index_does_not_mix_endpoints_from_two_queries() {
+        let index = AheadIndex::new();
+        let near = Ahead::from_ranges(vec![(10, 20)]);
+        let far = Ahead::from_ranges(vec![(30, 60)]);
+        index.publish(&near, None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..4_000 {
+                    index.publish(&far, None);
+                    index.publish(&near, None);
+                }
+            });
+            for _ in 0..4_000 {
+                assert!(!index.covers(12, 40));
+            }
+        });
+    }
+
+    #[test]
+    fn shared_and_exclusive_notes_dirty_the_pages_buckets() {
+        let at = 0x13_7fff_0000;
+        let page = at / PAGE;
+        let mut notes = Notes::new();
+        let before = copy_generation();
+        notes.note(page, WHOLE, 1);
+        assert!(!bucket_clean_since(at, at + PAGE, before));
+
+        let before = copy_generation();
+        notes
+            .hold(shards_of(page + 1, page + 2), true)
+            .note(page + 1, 1, 2);
+        assert!(!bucket_clean_since(at + PAGE, at + 2 * PAGE, before));
+        assert!(!bucket_clean_since(at, at + 2 * PAGE, before));
+    }
+
+    #[test]
+    fn guard_invalidation_dirties_its_bucket() {
+        let at = 0x15_4310_0000;
+        let before = copy_generation();
+        unpublish(at / BLOCK);
+        assert!(!bucket_clean_since(at, at + PAGE, before));
+    }
 }
 
 #[cfg(test)]
@@ -4526,6 +4759,7 @@ mod tests {
             j.ahead = Ahead::from_ranges(vec![(plain / PAGE, plain / PAGE + 1)]);
             j.ahead_mapping = changes();
             j.kept = true;
+            j.publish_ahead();
         }
         assert!(prepare_raw_copy_note(&reading, plain, 1).is_none());
         ask_once_end();
