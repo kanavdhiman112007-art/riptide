@@ -3485,6 +3485,13 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
+/// Whether any 64 KiB block overlapping `[at, at + len)` is currently read-only
+/// guarded (lock-free bitset check).
+pub(crate) fn block_protected(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len);
+    !light() || PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK))
+}
+
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {

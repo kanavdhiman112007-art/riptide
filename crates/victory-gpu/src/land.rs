@@ -597,22 +597,30 @@ unsafe fn piece_at(
     let base = title / PAGE;
     if beside.is_none() {
         drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
+        if crate::watch::block_protected(title, end) {
+            differing.fill(false);
+            for_pages(title, parts, |from, n| {
+                // SAFETY: the caller's.
+                if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                    differing[(title + from) / PAGE - base] = true;
+                }
+            });
+            let Some(first) = differing.iter().position(|&d| d) else {
+                for_pages(title, parts, |_, _| count(stat::PAGES, 1));
+                return 0;
+            };
+            let last = differing.iter().rposition(|&d| d).unwrap_or(first);
+            let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
+            let opening = std::time::Instant::now();
+            crate::watch::landing(from, to - from);
+            spent(stat::NOTES, opening);
+        } else {
+            // No 64 KiB block here is guarded: skip the extra `differ` read pass
+            // over `now` and `held` and let `safecopy::merge` stream in one pass.
+            let opening = std::time::Instant::now();
+            crate::watch::landing(title, end);
+            spent(stat::NOTES, opening);
+        }
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
