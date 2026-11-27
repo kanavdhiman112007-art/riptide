@@ -146,6 +146,22 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
+/// Whether a title barrier group with no work recorded since the one before
+/// is left out (on by default; `VICTORY_BARRIER_SKIP=0`: kept).
+#[cfg(windows)]
+fn barrier_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// Work recorded into list `this` that a later barrier must order.
+fn note_work(this: This) {
+    #[cfg(windows)]
+    with_state(this, |_, state| state.note_work());
+    #[cfg(not(windows))]
+    let _ = this;
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
@@ -896,6 +912,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    note_work(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -928,6 +945,7 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    note_work(this);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1018,6 +1036,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    note_work(this);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1301,6 +1320,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    note_work(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1377,6 +1397,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    note_work(this);
     #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
@@ -1427,6 +1448,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    note_work(this);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
@@ -1466,6 +1488,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    note_work(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1518,6 +1541,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    note_work(this);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2185,7 +2209,28 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
+        let mut work = 1;
+        with_state(this, |_, state| work = state.barrier());
+        {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let n = SEEN[0].fetch_add(1, Relaxed) + 1;
+            if work == 0 {
+                SEEN[1].fetch_add(1, Relaxed);
+            }
+            if n.is_multiple_of(4096) {
+                tracing::info!(
+                    "the title's barrier groups: {n} so far, {} of them with no draw, dispatch or indirect execution since the barrier before",
+                    SEEN[1].load(Relaxed)
+                );
+            }
+        }
+        // Nothing recorded since the barrier before in this list: this one
+        // orders nothing more (about 20% of the title's barrier groups, each
+        // a global UAV barrier; `VICTORY_BARRIER_SKIP=0`: all kept).
+        if work == 0 && barrier_skip() {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.

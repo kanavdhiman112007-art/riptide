@@ -262,11 +262,23 @@ unsafe impl Send for Aside {}
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static NEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if !wait_resident() {
+        return Ok(());
+    }
+    // Coalesce concurrent callers: any Copy-queue submission started AFTER our
+    // MakeResident returned waits on WDDM VidMm paging for our allocation too.
+    let ticket = NEED.fetch_add(1, Ordering::AcqRel) + 1;
+    if DONE.load(Ordering::Acquire) >= ticket {
         return Ok(());
     }
     let started = std::time::Instant::now();
     let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if DONE.load(Ordering::Acquire) >= ticket {
+        return Ok(());
+    }
+    let target = NEED.load(Ordering::Acquire);
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -319,6 +331,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
             WaitForSingleObject(a.event, INFINITE);
         }
     }
+    DONE.store(target, Ordering::Release);
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
@@ -388,10 +401,10 @@ pub(crate) fn keep_freed() -> bool {
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 /// With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    let effective = match (avail_phys, crate::residency::headroom()) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    // Prefer `residency::headroom()` when sampled: on Windows 11, Standby file
+    // caching frequently keeps raw `ullAvailPhys` around 1.0-1.5 GiB while
+    // `ullAvailPageFile` still has 12+ GiB free commit.
+    let effective = crate::residency::headroom().or(avail_phys);
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
@@ -2091,22 +2104,45 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Trims excess spare scratch chunks under host memory pressure while keeping
-/// a 96 MiB working set so workers do not thrash `MakeResident` (drains to 0
-/// only under `critical_commit`).
+/// Trims excess spare scratch chunks and pooled list upload buffers under host
+/// memory pressure while keeping a working set so workers do not thrash
+/// `MakeResident` (drains to 0 only under `critical_commit`).
 fn trim_spare_chunks() {
-    let keep = if crate::residency::critical_commit() {
-        0
-    } else {
-        SPARE_PRESSURED
-    };
+    let critical = crate::residency::critical_commit();
+    let keep = if critical { 0 } else { SPARE_PRESSURED };
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.bytes <= keep {
-            return;
+            Vec::new()
+        } else {
+            let mut out = Vec::new();
+            while spare.bytes > keep {
+                let Some((chunk, size)) = spare.kept.pop() else {
+                    break;
+                };
+                spare.bytes -= size;
+                out.push((chunk, size));
+            }
+            out
+        }
+    };
+    if !freed.is_empty() {
+        let count = freed.len() as u64;
+        let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        drop(freed);
+    }
+    let keep_uploads = if critical { 0 } else { UPLOAD_POOL_PRESSURED };
+    let trim_uploads = |pool: &Mutex<Spare<Chunk>>| -> Vec<(Chunk, u64)> {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.bytes <= keep_uploads {
+            return Vec::new();
         }
         let mut out = Vec::new();
-        while spare.bytes > keep {
+        while spare.bytes > keep_uploads {
             let Some((chunk, size)) = spare.kept.pop() else {
                 break;
             };
@@ -2115,15 +2151,74 @@ fn trim_spare_chunks() {
         }
         out
     };
-    if freed.is_empty() {
+    let freed_shared = trim_uploads(&SPARE_SHARED_UPLOADS);
+    let freed_plain = trim_uploads(&SPARE_PLAIN_UPLOADS);
+    drop(freed_shared);
+    drop(freed_plain);
+}
+
+/// Power-of-two bucketed pools for `HostList::upload` (eliminates per-copy
+/// `CreateCommittedResource` + `MakeResident` + Copy-queue `mapped()` stalls).
+const UPLOAD_POOL_MIN: u64 = 64 << 10;
+const UPLOAD_POOL_MAX_ONE: u64 = 16 << 20;
+const UPLOAD_POOL_LIMIT: u64 = 128 << 20;
+const UPLOAD_POOL_PRESSURED: u64 = 32 << 20;
+static SPARE_SHARED_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE_PLAIN_UPLOADS: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+fn upload_bucket(size: u64) -> Option<u64> {
+    (size <= UPLOAD_POOL_MAX_ONE).then(|| size.max(UPLOAD_POOL_MIN).next_power_of_two())
+}
+
+fn take_list_upload(host: &Host, bucket: u64, shared: bool) -> Option<Chunk> {
+    let pool = if shared { &SPARE_SHARED_UPLOADS } else { &SPARE_PLAIN_UPLOADS };
+    if let Some(chunk) = pool.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+        return Some(chunk);
+    }
+    let (buffer, data) = if shared { host.shared_buffer(bucket)? } else { host.upload_buffer(bucket)? };
+    name(&buffer, || format!("list upload pool {bucket:#x}"));
+    Some(Chunk { buffer, data: data as usize })
+}
+
+fn give_list_uploads(uploads: Vec<(Chunk, u64, bool)>) {
+    if uploads.is_empty() {
         return;
     }
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    let mut freed = Vec::new();
+    let keep = scratch_pool() && !crate::residency::critical_commit();
+    if !keep {
+        drop(uploads);
+        return;
+    }
+    let limit = if crate::residency::pressured() { UPLOAD_POOL_PRESSURED } else { UPLOAD_POOL_LIMIT };
+    let mut shared_back = Vec::new();
+    let mut plain_back = Vec::new();
+    for (chunk, bucket, shared) in uploads {
+        // Only recycle when nothing else holds a COM ref to this buffer.
+        if references(&chunk.buffer) != 1 {
+            freed.push(chunk);
+        } else if shared {
+            shared_back.push((chunk, bucket));
+        } else {
+            plain_back.push((chunk, bucket));
+        }
+    }
+    if !shared_back.is_empty() {
+        let mut spare = SPARE_SHARED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, bucket) in shared_back {
+            if let Some(drop_me) = spare.give(chunk, bucket, limit) {
+                freed.push(drop_me);
+            }
+        }
+    }
+    if !plain_back.is_empty() {
+        let mut spare = SPARE_PLAIN_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, bucket) in plain_back {
+            if let Some(drop_me) = spare.give(chunk, bucket, limit) {
+                freed.push(drop_me);
+            }
+        }
+    }
     drop(freed);
 }
 
@@ -2404,7 +2499,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Bucket-pooled `HostList::upload` buffers returned after the list's fence.
+    pooled_uploads: Vec<(Chunk, u64, bool)>,
+    /// The bytes of `uploads` and `pooled_uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -2465,6 +2562,15 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// Holds a bucket-pooled upload `chunk` (`bucket` bytes) until the list is
+    /// reset or its flight completes, then returns it to the pool.
+    fn hold_pooled_upload(&mut self, chunk: Chunk, bucket: u64, shared: bool) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(bucket, Ordering::Relaxed);
+        self.upload_bytes += bucket;
+        self.pooled_uploads.push((chunk, bucket, shared));
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -2476,8 +2582,14 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        // Drop deferred copy steps first so any `ID3D12Resource` clone held by
+        // `Step::Fill` is released before checking `references(&chunk.buffer) == 1`.
+        self.copies.clear();
         give_chunks(std::mem::take(&mut self.plane_uploads));
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        let pooled = std::mem::take(&mut self.pooled_uploads);
+        let total = self.uploads.len() + pooled.len();
+        give_list_uploads(pooled);
+        ALIVE[6].fetch_sub(total as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -2659,6 +2771,13 @@ fn relay_exact() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
+/// Whether a host list waits at its close for the refreshes found beside
+/// its recording (`VICTORY_COMING_AT_CLOSE=1`; off: at its submission).
+fn coming_at_close() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMING_AT_CLOSE").is_some_and(|v| v == "1"))
+}
+
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
@@ -3956,6 +4075,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
+    crate::port_rt::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -5861,6 +5981,11 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Submission<'a> {
+        // The refreshes found beside each list's recording, before anything
+        // looks at its steps ([`HostList::close`]).
+        for list in runs {
+            list.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6702,7 +6827,13 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
-        self.take_coming();
+        // The refreshes another thread is still finding for the list are
+        // taken at its submission (`Host::submit`), not here: waiting for
+        // them held the recording thread, and the list counted as not
+        // recorded, 10 to 27 ms a frame (`VICTORY_COMING_AT_CLOSE=1`: here).
+        if coming_at_close() {
+            self.take_coming();
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -6730,7 +6861,7 @@ impl HostList {
     }
 
     /// The refreshes that were still to come are put among the steps.
-    fn take_coming(&self) {
+    pub(crate) fn take_coming(&self) {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
@@ -7211,6 +7342,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -7286,9 +7418,38 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        let src = self.forward_fill(src as usize, len);
         self.deferred()
             .copies
-            .push(Step::Fill(dst as usize, src as usize, len, None));
+            .push(Step::Fill(dst as usize, src, len, None));
+    }
+
+    /// Renderer port RT: where a fill of `[src, src + len)` recorded now
+    /// takes its bytes. If the last step of this list that writes them is a
+    /// copy at its place ([`place`]) that holds all of them and copies what
+    /// the CPU takes out of its source at submission, and no step since
+    /// writes the source or declares a shader write over either, the fill
+    /// takes them out of that source: the same bytes the card has there when
+    /// the list reads them (`crate::port_rt`). Else `src`.
+    fn forward_fill(&self, src: usize, len: usize) -> usize {
+        if !crate::port_rt::on() || len == 0 {
+            return src;
+        }
+        let deferred = self.deferred();
+        let seen = deferred.copies.iter().rev().map(|step| match step {
+            Step::Placed(p) => crate::port_rt::Seen::Placed { dst: p.dst, src: p.src, len: p.len, from_upload: p.from_upload() },
+            &Step::Copy(d, _, n) => crate::port_rt::Seen::Writes(d, d + n),
+            &Step::RawCopy { dst, len, .. } => crate::port_rt::Seen::Writes(dst, dst + len),
+            &Step::GpuWrite(_, a, n) => crate::port_rt::Seen::Writes(a, a + n),
+            _ => crate::port_rt::Seen::Nothing,
+        });
+        match crate::port_rt::forwarded(seen, src, len) {
+            Some(from) => {
+                crate::port_rt::count(crate::port_rt::FORWARDED);
+                from
+            }
+            None => src,
+        }
     }
 
     /// The host address of `len` bytes of scratch memory that hold the title
@@ -7309,16 +7470,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+        let src = self.forward_fill(src as usize, len);
         self.deferred()
             .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+            .push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        let src = self.forward_fill(src as usize, len);
+        self.deferred().copies.push(Step::Fill(dst as usize, src, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -7371,12 +7534,21 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset (bucket-pooled for <= 16 MiB to avoid per-copy `MakeResident`
+    /// and Copy-queue `mapped()` stalls).
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let shared = card_steps::stage() > 1;
+        if scratch_pool()
+            && let Some(bucket) = upload_bucket(size)
+        {
+            let chunk = take_list_upload(host, bucket, shared)?;
+            let buffer = chunk.buffer.clone();
+            let data = chunk.data as *mut u8;
+            self.deferred().hold_pooled_upload(chunk, bucket, shared);
+            return Some((buffer, data));
+        }
+        let (buffer, data) = if shared { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -11742,6 +11914,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn upload_bucket_rounds_and_caps() {
+        use super::upload_bucket;
+        assert_eq!(upload_bucket(0), Some(64 << 10));
+        assert_eq!(upload_bucket(4096), Some(64 << 10));
+        assert_eq!(upload_bucket(64 << 10), Some(64 << 10));
+        assert_eq!(upload_bucket((64 << 10) + 1), Some(128 << 10));
+        assert_eq!(upload_bucket(3 << 20), Some(4 << 20));
+        assert_eq!(upload_bucket(16 << 20), Some(16 << 20));
+        assert_eq!(upload_bucket((16 << 20) + 1), None);
     }
 }
 

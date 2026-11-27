@@ -111,8 +111,10 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
-    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// ForceEarlyDepthStencil (`[earlydepthstencil]`; no `SFI0` bit; fxceless #907).
+    pub const EARLY_DEPTH: u64 = 1 << 3;
+    pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -170,6 +172,40 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Optional lower null-slot clamp for bindless (`ResourceHeap`) accesses only
+/// (0: use [`VIEW_LIMIT`]). On 1M-capped hosts (NVIDIA), dynamic per-draw
+/// tables and by-address memory views live above the title's mirrored slots
+/// (`[bindless_null + 1 .. VIEW_LIMIT)`), so clamping bindless indices to
+/// `bindless_null` prevents out-of-range title indices from aliasing live
+/// dynamic tables while keeping table and memory accesses working up to
+/// [`VIEW_LIMIT`].
+static BINDLESS_VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`BINDLESS_VIEW_LIMIT`].
+pub fn set_bindless_view_heap_limit(null_slot: u32) {
+    BINDLESS_VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`BINDLESS_VIEW_LIMIT`]: the null slot bindless `ResourceHeap` accesses
+/// clamp to (0: same as [`view_heap_limit`]).
+pub fn bindless_view_heap_limit() -> u32 {
+    BINDLESS_VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which upper bound to clamp a view heap index to in [`Shader::heap_handle_clamped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeapClamp {
+    /// Already bounded inside the host heap (e.g. a raw twin).
+    None,
+    /// Full host view heap limit ([`view_heap_limit`]): allows title and dynamic
+    /// slots, clamping out-of-range indices to the end null slot.
+    Heap,
+    /// Bindless title-only limit ([`bindless_view_heap_limit`], falling back to
+    /// [`view_heap_limit`]): prevents out-of-range bindless indices from reading
+    /// dynamic slots.
+    Bindless,
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -514,9 +550,39 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        let clamp = if bounded {
+            HeapClamp::None
+        } else {
+            HeapClamp::Heap
+        };
+        self.heap_handle_clamped(block, index, sampler, nonuniform, props, clamp)
+    }
+
+    /// [`Shader::heap_handle`] with an explicit [`HeapClamp`] policy.
+    pub(crate) fn heap_handle_clamped(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        clamp: HeapClamp,
+    ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
+        // (the raw twins of buffer views lie past it: such an index comes bounded; on 1M-capped
+        // hosts, bindless `ResourceHeap` accesses clamp to `BINDLESS_VIEW_LIMIT` before dynamic slots)
+        let limit = match clamp {
+            HeapClamp::None => 0,
+            HeapClamp::Heap => VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed),
+            HeapClamp::Bindless => {
+                let b = BINDLESS_VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+                if b != 0 {
+                    b
+                } else {
+                    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+                }
+            }
+        };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);

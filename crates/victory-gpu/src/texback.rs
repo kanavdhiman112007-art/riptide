@@ -18,7 +18,12 @@
 //! reads are copied back too (about a megabyte per such list). The copy shows
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
+//!
+//! Read-back buffers are pooled after their lists are reset or released.
+//! Reuse avoids allocation churn that exhausted DMA mappings on NVIDIA's
+//! open kernel driver.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -124,14 +129,82 @@ impl Target {
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
 }
 
+/// Spare read-back buffers by size class, and the total bytes kept spare.
+static SPARE: Mutex<(BTreeMap<u64, Vec<ID3D12Resource>>, u64)> = Mutex::new((BTreeMap::new(), 0));
+const DEFAULT_SPARE_BYTES: u64 = 256 << 20;
+const MAX_POOLED_BUFFER: u64 = 16 << 20;
+/// Read-back buffers reused and made, respectively.
+static SPARE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_READBACK_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_SPARE_BYTES, |mb| mb.saturating_mul(1 << 20))
+    })
+}
+
+/// The allocation size for a pooled buffer, or zero for a dedicated buffer.
+fn pool_size(total: u64, on: bool) -> u64 {
+    if on && total <= MAX_POOLED_BUFFER {
+        total.max(64 << 10).next_power_of_two()
+    } else {
+        0
+    }
+}
+
+/// Read-back buffers stay in COPY_DEST. The GPU overwrites the footprint
+/// texels that the tiler reads, so a spare can be used as-is.
+fn read_back_buffer(host: &crate::host::Host, total: u64) -> Option<(ID3D12Resource, u64)> {
+    let size = pool_size(total, crate::toggled!("VICTORY_READBACK_POOL"));
+    if size != 0 {
+        let spare = {
+            let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let took = all.0.get_mut(&size).and_then(Vec::pop);
+            if took.is_some() {
+                all.1 -= size;
+            }
+            took
+        };
+        if let Some(buffer) = spare {
+            SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            return Some((buffer, size));
+        }
+    }
+    let bytes = if size == 0 { total } else { size };
+    let buffer = host.read_back_buffer(bytes)?;
+    SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+    crate::host::name(&buffer, || format!("texback read-back buffer of {bytes} bytes"));
+    Some((buffer, size))
+}
+
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    pooled: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.pooled == 0 {
+            return;
+        }
+        // Deferred owns this through every submission and landing of the
+        // recording. It drops at reset or release after the last GPU use.
+        let cap = spare_most();
+        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pooled <= cap.saturating_sub(all.1) {
+            all.0.entry(self.pooled).or_default().push(self.buffer.clone());
+            all.1 += self.pooled;
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +250,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, pooled) = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +267,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, pooled, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -244,7 +317,13 @@ pub(crate) fn land(back: &Back) {
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        tracing::info!(
+            copied,
+            bytes = size,
+            buffers_reused = SPARE_STATS[0].load(Ordering::Relaxed),
+            buffers_made = SPARE_STATS[1].load(Ordering::Relaxed),
+            "texture readback landed"
+        );
     }
 }
 
@@ -269,5 +348,16 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn readback_buffers_pool_by_power_of_two_up_to_16_mib() {
+        assert_eq!(pool_size(1, true), 64 << 10);
+        assert_eq!(pool_size(64 << 10, true), 64 << 10);
+        assert_eq!(pool_size((256 * 256 * 4) * 4 / 3, true), 512 << 10);
+        assert_eq!(pool_size(16 << 20, true), 16 << 20);
+        assert_eq!(pool_size((16 << 20) + 1, true), 0);
+        assert_eq!(pool_size(u64::MAX, true), 0);
+        assert_eq!(pool_size(1, false), 0);
     }
 }
