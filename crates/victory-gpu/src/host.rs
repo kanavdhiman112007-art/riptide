@@ -248,6 +248,24 @@ fn wait_resident_upload() -> bool {
     *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT_UPLOAD").is_some_and(|v| v == "1"))
 }
 
+/// Whether new buffers of the card's (unordered access, and the PC's shared
+/// with it) are also made resident and waited for before their mapping is
+/// (on by default; `VICTORY_WAIT_RESIDENT_CARD=0`: made resident by their creation, ~15% faster in
+/// the boat run, 11.9 -> 13.7 fps, but a shirt texture showed more noise there: not yet cleared).
+/// The mapping wait ([`mapped_at`]) stays: a copy-queue submission after the
+/// creation waits for the system's paging of it, which is what keeps lists
+/// sent before from reading unmapped memory. In the opening ~20,000 such
+/// buffers each waited ~0.7 ms in `MakeResident` on top of that.
+fn wait_resident_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT_CARD").is_none_or(|v| v != "0"))
+}
+
+/// [`not_resident`] for the buffers [`wait_resident_card`] covers.
+fn card_not_resident() -> D3D12_HEAP_FLAGS {
+    if wait_resident_card() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -10940,7 +10958,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    card_not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -10948,7 +10966,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident_at(&self.device, b, ResSite::Shared)?;
+                    if wait_resident_card() {
+                        resident_at(&self.device, b, ResSite::Shared)?;
+                    }
                     mapped_at(&self.device, ResSite::Shared)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -11079,7 +11099,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                not_resident(),
+                card_not_resident(),
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -11091,7 +11111,12 @@ impl Host {
             crate::book::made(b, || "an unordered access buffer".into());
         }
         let made = made
-            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_at(&self.device, b, ResSite::Uav)))
+            .and_then(|()| {
+                if !wait_resident_card() {
+                    return Ok(());
+                }
+                buffer.as_ref().map_or(Ok(()), |b| resident_at(&self.device, b, ResSite::Uav))
+            })
             .and_then(|()| mapped_at(&self.device, ResSite::Uav));
         match made {
             Ok(()) => buffer,
