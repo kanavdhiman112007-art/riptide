@@ -1264,13 +1264,67 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
-            };
-            // SAFETY: a valid vibration; an empty slot just fails.
-            unsafe { XInputSetState(slot as u32, &speeds) };
+            if rumble_aside() {
+                rumble_later(slot, low, high);
+                return;
+            }
+            set_motors(slot, low, high);
         }
+    }
+
+    fn set_motors(slot: usize, low: u16, high: u16) {
+        let speeds = XINPUT_VIBRATION {
+            wLeftMotorSpeed: low,
+            wRightMotorSpeed: high,
+        };
+        // SAFETY: a valid vibration; an empty slot just fails.
+        unsafe { XInputSetState(slot as u32, &speeds) };
+    }
+
+    /// Whether the motors are set by a thread of ours, and only when their
+    /// levels change (`VICTORY_RUMBLE_ASIDE=0`: by the title's thread at
+    /// each call, as before). `XInputSetState` can take milliseconds (a pad
+    /// on Bluetooth), the title sets the levels again and again while a pad
+    /// shakes, and it was called with the input hub's lock held: frames
+    /// dropped whenever the pad vibrated.
+    fn rumble_aside() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_RUMBLE_ASIDE").is_none_or(|v| v != "0"))
+    }
+
+    /// The levels asked for per slot (low << 16 | high) and those set.
+    static WANTED: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
+    static SET: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
+    static RUMBLE_MOVED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+    fn rumble_later(slot: usize, low: u16, high: u16) {
+        if slot >= PADS {
+            return;
+        }
+        let levels = (u32::from(low) << 16) | u32::from(high);
+        if WANTED[slot].swap(levels, Ordering::AcqRel) == levels {
+            return;
+        }
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let _ = std::thread::Builder::new().name("victory-rumble".into()).spawn(|| loop {
+                {
+                    let mut moved = RUMBLE_MOVED.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*moved {
+                        moved = RUMBLE_MOVED.1.wait(moved).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    *moved = false;
+                }
+                for slot in 0..PADS {
+                    let wanted = WANTED[slot].load(Ordering::Acquire);
+                    if SET[slot].swap(wanted, Ordering::AcqRel) != wanted {
+                        set_motors(slot, (wanted >> 16) as u16, wanted as u16);
+                    }
+                }
+            });
+        });
+        *RUMBLE_MOVED.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        RUMBLE_MOVED.1.notify_one();
     }
 
     /// A key's virtual-key code: a letter, a digit, or `Enter`, `Esc`,
