@@ -446,6 +446,43 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+thread_local! {
+    /// Wave-wide branches for the program being translated on this thread
+    /// ([`with_wave_wide`]), with `VICTORY_WAVE_WIDE` unset.
+    static WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `VICTORY_WAVE_WIDE_ONLY=<hash prefix>,...` names the container whose hash (as a
+/// run's log names it: the first 16 hex digits of its BLAKE3) is `hash`. Those programs alone
+/// get the wave-wide form that `VICTORY_WAVE_WIDE=1` gives every program (ported from the
+/// fx/latest tree): the form is off by default because it once left a dispatch on the card
+/// until the device was reset, so it is turned on only for programs checked one by one.
+/// Wave64 compute programs that a 32-lane NVIDIA host otherwise drops outright (their
+/// dispatches never run and the buffers they fill keep stale bytes: trees flickering in
+/// the prologue's yard, 2026-11-27) are named in the launcher.
+pub fn wave_wide_only(hash: &str) -> bool {
+    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("VICTORY_WAVE_WIDE_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    let hash = hash.to_lowercase();
+    only.iter().any(|o| hash.starts_with(o.as_str()))
+}
+
+/// Runs `f` (a translation on this thread) with the wave-wide form on when `on`
+/// ([`wave_wide_only`]).
+pub fn with_wave_wide<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let before = WIDE_HERE.replace(on);
+    let r = f();
+    WIDE_HERE.set(before);
+    r
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -580,7 +617,7 @@ pub fn emit(
                     // CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped (widened branch B56 after all loops)
                     | [0x2b, 0x53, 0xca, 0x68, 0x7f, 0xa9, 0xa5, 0xe8, 0x68, 0xfc, 0x60, 0x03, 0x62, 0x7b, 0xc6, 0x0e]
             );
-        let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        let wide_on = wide_option.as_ref().map_or(scene_kernel || WIDE_HERE.get(), |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
