@@ -3449,21 +3449,28 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
-    pub(crate) fn make_null(&self, index: u32) {
+    /// Makes slot `index` read nothing without writing stride metadata (used
+    /// when `note_buffer(index, None, ..)` immediately follows to avoid double
+    /// uncached write-combining writes to `self.strides`).
+    fn make_null_view_only(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
+        } else if let Some(t) = null_templates() {
+            self.copy_from(index, t.view_handle);
         } else {
-            if let Some(t) = null_templates() {
-                self.copy_from(index, t.view_handle);
-            } else {
-                null_view(self.at(index));
-                self.put(index);
-            }
-            self.write_view_metadata(index, 0, 0);
+            null_view(self.at(index));
+            self.put(index);
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    pub(crate) fn make_null(&self, index: u32) {
+        self.make_null_view_only(index);
+        if !self.sampler {
+            self.write_view_metadata(index, 0, 0);
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -3955,7 +3962,7 @@ impl HostHeap {
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                self.make_null(index);
+                self.make_null_view_only(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.

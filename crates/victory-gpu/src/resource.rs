@@ -1275,12 +1275,64 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// Optional cap on the longest side (in texels) of host copies made for
+/// title-filled 2D multi-mip textures (`VICTORY_TEXTURE_MAX_SIDE=<texels>`,
+/// e.g. `1024`; unset or `0`: full resolution). Skips leading mip levels on
+/// huge streamed world textures via the existing `base_level` / `from_base`
+/// pipeline, cutting both VRAM usage and CPU detile/upload work by 75%+ per
+/// skipped level while leaving render targets, depth, UI, and single-mip
+/// textures untouched.
+#[cfg(windows)]
+fn texture_max_side() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_SIDE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if cap > 0 {
+            tracing::info!(
+                max_side = cap,
+                "capping streamed 2D world textures to <= {cap}px via mip skip (VICTORY_TEXTURE_MAX_SIDE)"
+            );
+        }
+        cap
+    })
+}
+
+/// Minimum leading mip level to skip for `desc` under a `max_side` cap (`0`
+/// when uncapped, non-2D, non-title-filled, single-mip, or already <= `max_side`).
+#[cfg(windows)]
+fn max_side_mip(desc: &ResourceDesc, max_side: u64) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    if max_side == 0
+        || !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.mip_levels <= 1
+        || desc.sample_count > 1
+    {
+        return 0;
+    }
+    let mut w = desc.width;
+    let mut h = u64::from(desc.height);
+    let mut skip = 0u32;
+    let limit = u32::from(desc.mip_levels) - 1;
+    while skip < limit && (w > max_side || h > max_side) {
+        w = (w >> 1).max(1);
+        h = (h >> 1).max(1);
+        skip += 1;
+    }
+    skip
+}
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     const TEXTURE_2D: u32 = 3;
+    let first = first.max(max_side_mip(desc, texture_max_side()));
     if first == 0
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
@@ -1311,7 +1363,8 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    let cap = texture_max_side();
+    if (first == 0 && cap == 0) || !held_only() {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1323,11 +1376,15 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+            let effective = first.max(max_side_mip(&d, cap));
+            if effective == 0 {
+                return Some(whole);
+            }
             let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
-            Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            Some(layout.bytes_from(read_from(layout, effective)).min(whole))
         })
     })
 }
@@ -1613,23 +1670,31 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them, plus any `VICTORY_TEXTURE_MAX_SIDE` cap.
         let mut base = 0;
         let mut prefill = None;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
-            let wanted = r.host.wanted.load(Relaxed);
-            let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
-                base = base_level(&r.desc, first);
-            }
-            // The store has its larger levels: made whole at once.
-            if base > 0
-                && tiled.is_none()
-                && let Some(found) = stored_levels(r, first)
-            {
-                base = 0;
-                prefill = Some(found);
+        let cap_mip = max_side_mip(&r.desc, texture_max_side());
+        if shape_fits && alias_of(this).is_none() {
+            if r.host.placed.load(Relaxed) && held_only() {
+                let wanted = r.host.wanted.load(Relaxed);
+                let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+                let first = wanted.min(viewed);
+                if first != u32::MAX {
+                    base = base_level(&r.desc, first);
+                } else if cap_mip > 0 {
+                    base = base_level(&r.desc, cap_mip);
+                }
+                // The store has its larger levels: made whole at once (only when uncapped).
+                if base > 0
+                    && cap_mip == 0
+                    && tiled.is_none()
+                    && let Some(found) = stored_levels(r, first)
+                {
+                    base = 0;
+                    prefill = Some(found);
+                }
+            } else if cap_mip > 0 && tiled.is_none() {
+                base = base_level(&r.desc, cap_mip);
             }
         }
         let texture = match texture {
@@ -4721,5 +4786,33 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn max_side_mip_caps_large_streamed_2d_textures_only() {
+        let mut tex2k = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 2048,
+            height: 2048,
+            depth_or_array_size: 1,
+            mip_levels: 12,
+            format: 98,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(max_side_mip(&tex2k, 0), 0);
+        assert_eq!(max_side_mip(&tex2k, 2048), 0);
+        assert_eq!(max_side_mip(&tex2k, 1024), 1);
+        assert_eq!(max_side_mip(&tex2k, 512), 2);
+        // Render targets (`flags & 1 != 0`) and single-mip UI textures are never capped.
+        let mut rt = tex2k;
+        rt.flags = 1;
+        assert_eq!(max_side_mip(&rt, 1024), 0);
+        tex2k.mip_levels = 1;
+        assert_eq!(max_side_mip(&tex2k, 1024), 0);
     }
 }

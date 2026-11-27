@@ -2351,12 +2351,16 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     }
 }
 
-/// Once a frame: a hundredth of the known holes are looked at, in case one
+/// Every 8th frame: a thousandth of the known holes are looked at, in case one
 /// was filled with nobody telling ([`title_memory_allocated`],
 /// [`title_memory_remapped`]), which no title we know does.
 pub(crate) fn look_at_holes() {
-    const PARTS: usize = 100;
+    const PARTS: usize = 1000;
     if !known_holes() {
+        return;
+    }
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(8) {
         return;
     }
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

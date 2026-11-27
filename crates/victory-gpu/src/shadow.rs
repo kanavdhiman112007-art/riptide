@@ -685,7 +685,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let ranges = shadow
             .card
             .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+            .filter(|c| c.touched.load(Ordering::Acquire) && c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = joined(std::mem::take(&mut *dirty));
@@ -5223,19 +5223,35 @@ impl Shadow {
             skip
         };
         let mut put = 0;
+        let mut near: Vec<(usize, usize)> = Vec::new();
+        let mut parts_buf: Vec<(usize, usize)> = Vec::new();
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let whole = [(0, hi - lo)];
+            let parts: &[(usize, usize)] = if skip.is_empty() {
+                &whole
+            } else {
+                near.clear();
+                near.extend(skip.iter().copied().filter(|&(a, b)| a < hi && b > lo));
+                if near.is_empty() {
+                    &whole
+                } else {
+                    parts_buf.clear();
+                    for (a, b) in outside(lo, hi, std::mem::take(&mut near)) {
+                        parts_buf.push((a - lo, b - lo));
+                    }
+                    &parts_buf
+                }
+            };
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
