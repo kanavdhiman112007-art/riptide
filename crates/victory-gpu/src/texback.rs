@@ -132,11 +132,67 @@ pub(crate) struct Back {
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// The pool size class the buffer goes back to when dropped (0: none).
+    pooled: u64,
 }
 
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+}
+
+/// Read-back buffers kept for the next copy-back of a texture
+/// (`VICTORY_BACK_POOL=0`: one made and released per copy, as before). A
+/// buffer was made and released per texture copied back, per frame: each a
+/// committed resource the system maps and unmaps, about 9 % of the
+/// submitting thread's time in the jail (profile of 2026-11-27, the drop of
+/// `Back` in `list::recycle`). A `Back` is dropped only once its list ran
+/// and was landed (the list's reset), so its buffer is free to reuse. Kept
+/// by power-of-two size from 64 KiB, at most [`POOL_CAP`] bytes in all.
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BACK_POOL").is_none_or(|v| v != "0"))
+}
+
+const POOL_CAP: u64 = 768 << 20;
+
+struct Pool {
+    free: std::collections::HashMap<u64, Vec<ID3D12Resource>>,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the pool only holds and hands
+// them out under its lock.
+unsafe impl Send for Pool {}
+
+fn pool() -> &'static Mutex<Pool> {
+    static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Pool { free: std::collections::HashMap::new(), bytes: 0 }))
+}
+
+/// The size class a copy of `size` bytes takes from the pool.
+fn bucket(size: u64) -> u64 {
+    size.max(64 << 10).next_power_of_two()
+}
+
+fn pooled(size: u64) -> Option<ID3D12Resource> {
+    let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let buffer = p.free.get_mut(&size)?.pop()?;
+    p.bytes -= size;
+    Some(buffer)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if self.pooled == 0 {
+            return;
+        }
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if p.bytes + self.pooled <= POOL_CAP {
+            p.bytes += self.pooled;
+            p.free.entry(self.pooled).or_default().push(self.buffer.clone());
+        }
     }
 }
 
@@ -177,7 +233,15 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, pooled) = if pool_on() {
+        let size = bucket(total);
+        match pooled(size) {
+            Some(buffer) => (buffer, size),
+            None => (host.read_back_buffer(size)?, size),
+        }
+    } else {
+        (host.read_back_buffer(total)?, 0)
+    };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +258,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket, pooled })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
