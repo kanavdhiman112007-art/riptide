@@ -31,7 +31,7 @@ use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(crate) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
@@ -39,7 +39,7 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
-    key: String,
+    pub(crate) key: String,
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
@@ -194,7 +194,7 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads, during initial loading.
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -205,6 +205,85 @@ fn wait_budget() -> Duration {
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
+}
+
+/// Draw count threshold above which the title is considered past initial
+/// loading and in active 3D gameplay (~30 world frames).
+const GAMEPLAY_DRAWS: u64 = 100_000;
+
+/// Whether smooth gameplay pipeline scheduling is enabled
+/// (`VICTORY_PIPELINE_GAMEPLAY_SMOOTH=0` disables it).
+fn gameplay_smooth_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_PIPELINE_GAMEPLAY_SMOOTH").is_none_or(|v| v != "0")
+    })
+}
+
+/// Waiting allowed per non-screen, non-scene-input pipeline during active
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WAIT_MS`, default 4 ms).
+fn gameplay_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_GAMEPLAY_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Maximum concurrent non-screen pipeline compiler workers during active
+/// gameplay (`VICTORY_PIPELINE_GAMEPLAY_WORKERS`, default `(cpus / 5).clamp(2, 4)`).
+fn gameplay_worker_cap_for(asked: Option<usize>, processors: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 64),
+        None => (processors / 5).clamp(2, 4),
+    }
+}
+
+fn gameplay_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        gameplay_worker_cap_for(
+            std::env::var("VICTORY_PIPELINE_GAMEPLAY_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            cpus,
+        )
+    })
+}
+
+fn in_gameplay() -> bool {
+    if !gameplay_smooth_enabled() {
+        return false;
+    }
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    if ACTIVE.load(Ordering::Relaxed) {
+        return true;
+    }
+    if crate::draw::drawn() >= GAMEPLAY_DRAWS {
+        if !ACTIVE.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                gameplay_wait_ms = gameplay_wait_budget().as_millis() as u64,
+                gameplay_workers = gameplay_worker_cap(),
+                "pipeline compilation switched to smooth gameplay mode (non-blocking area shaders + low-priority background workers)"
+            );
+        }
+        return true;
+    }
+    false
+}
+
+fn effective_wait_budget(screen: bool, scene_input: bool, gameplay: bool) -> Duration {
+    if screen {
+        screen_budget()
+    } else if gameplay && !scene_input {
+        gameplay_wait_budget().min(wait_budget())
+    } else {
+        wait_budget()
+    }
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -230,6 +309,13 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Queue progress `(waiting, peak)` for the HUD.
+pub(crate) fn progress() -> (u64, u64) {
+    let w = WAITING.load(Ordering::Relaxed);
+    let p = PEAK.load(Ordering::Relaxed).max(w);
+    (w, p)
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -240,6 +326,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        super::precompile::note(p);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -254,8 +341,28 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     if p.left_out.is_some() {
         return false;
     }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+        super::precompile::note(p);
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Queues a ray-tracing BVH builder pipeline at creation time when
+/// `VICTORY_BVH_BUILDER=1` so background workers compile all builder stages
+/// during loading instead of stalling the first 3D frame.
+pub(crate) fn early_builder(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+        super::precompile::note(p);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+    }
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
@@ -266,6 +373,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+        super::precompile::note(p);
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -287,7 +395,7 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = effective_wait_budget(screen, p.scene_input, in_gameplay());
     if budget.is_zero() {
         return;
     }
@@ -383,6 +491,8 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    /// Non-screen background workers currently compiling a pipeline.
+    making_bg: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -393,6 +503,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            making_bg: 0,
             requested: VecDeque::new(),
         }
     }
@@ -472,10 +583,30 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+/// Minimum queue depth that activates normal-priority burst compilation so a
+/// cold shader/pipeline batch cannot be starved by title loading threads.
+const BURST_THRESHOLD: u64 = 16;
+
+fn burst_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BURST").is_none_or(|v| v != "0"))
+}
+
+fn next(screens_only: bool, burst_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let gameplay = in_gameplay();
+        let allowed = if screens_only {
+            true
+        } else if burst_only {
+            !gameplay && WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD
+        } else {
+            !gameplay || queue.making_bg < gameplay_worker_cap()
+        };
+        if allowed && let Some(p) = queue.pop(screens_only, slow_limit()) {
+            if !screens_only {
+                queue.making_bg += 1;
+            }
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -497,54 +628,99 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Starts the workers ([`worker_count`]) on first use, plus dormant burst
+/// workers that help drain large cold batches at normal priority during loading.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            cpus,
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        let burst = burst_enabled();
+        let burst_total = std::env::var("VICTORY_PIPELINE_BURST_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(workers, 64))
+            .unwrap_or_else(|| cpus.saturating_sub(2).clamp(workers, 12));
+        let burst_extra = if burst { burst_total.saturating_sub(workers) } else { 0 };
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
+        tracing::info!(workers, burst_extra, screens, burst, "pipeline workers");
+        let set_priority = |priority: i32| {
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority));
+            }
+        };
+        for (count, prefix, screens_only, burst_only) in [
+            (workers, "victory-pipelines", false, false),
+            (burst_extra, "victory-pipelines-burst", false, true),
+            (screens, "victory-screen-pipelines", true, false),
+        ] {
+            for i in 0..count {
+                let spawned = std::thread::Builder::new()
+                    .name(format!("{prefix}-{i}"))
+                    .spawn(move || {
+                        use windows::Win32::System::Threading::{
+                            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+                            THREAD_PRIORITY_NORMAL,
+                        };
+                        let lowest = !screens_only
+                            && !burst_only
+                            && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                        let base_prio = if burst_only {
+                            THREAD_PRIORITY_NORMAL.0
+                        } else if lowest {
+                            THREAD_PRIORITY_LOWEST.0
                         } else {
-                            super::library::save(false);
+                            THREAD_PRIORITY_BELOW_NORMAL.0
+                        };
+                        let mut cur_prio = base_prio;
+                        set_priority(cur_prio);
+                        loop {
+                            let p = next(screens_only, burst_only);
+                            if !screens_only && !burst_only && burst {
+                                let want = if !in_gameplay()
+                                    && WAITING.load(Ordering::Relaxed) >= BURST_THRESHOLD
+                                {
+                                    THREAD_PRIORITY_NORMAL.0
+                                } else {
+                                    base_prio
+                                };
+                                if want != cur_prio {
+                                    set_priority(want);
+                                    cur_prio = want;
+                                }
+                            }
+                            p.make();
+                            if !screens_only || p.was_slow.load(Ordering::Relaxed) {
+                                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                if !screens_only {
+                                    queue.making_bg -= 1;
+                                }
+                                if p.was_slow.load(Ordering::Relaxed) {
+                                    queue.slow_now -= 1;
+                                }
+                                AVAILABLE.notify_all();
+                            }
+                            if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                drained();
+                            } else {
+                                super::library::save(false);
+                            }
                         }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "no pipeline worker");
+                } else {
+                    running = true;
+                }
             }
         }
         running
@@ -555,10 +731,11 @@ fn workers() -> bool {
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
-/// the cache saved (at most every 20 s).
+/// the cache saved right away so completed compilations are persisted.
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
-    if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+    let big = PEAK.swap(0, Ordering::Relaxed) >= 10;
+    if big {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -566,7 +743,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
-    super::library::save(false);
+    super::library::save(big);
 }
 
 #[cfg(test)]

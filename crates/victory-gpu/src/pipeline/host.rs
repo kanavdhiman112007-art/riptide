@@ -244,6 +244,225 @@ impl GraphicsState {
         }
     }
 
+    /// Encodes the graphics state deterministically for the pre-launch
+    /// pipeline blueprint cache (`early-blueprints.bin`).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        let put_u32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        let put_i32 = |o: &mut Vec<u8>, v: i32| o.extend_from_slice(&v.to_le_bytes());
+        put_i32(&mut out, self.blend.AlphaToCoverageEnable.0);
+        put_i32(&mut out, self.blend.IndependentBlendEnable.0);
+        for rt in &self.blend.RenderTarget {
+            put_i32(&mut out, rt.BlendEnable.0);
+            put_i32(&mut out, rt.LogicOpEnable.0);
+            put_i32(&mut out, rt.SrcBlend.0);
+            put_i32(&mut out, rt.DestBlend.0);
+            put_i32(&mut out, rt.BlendOp.0);
+            put_i32(&mut out, rt.SrcBlendAlpha.0);
+            put_i32(&mut out, rt.DestBlendAlpha.0);
+            put_i32(&mut out, rt.BlendOpAlpha.0);
+            put_i32(&mut out, rt.LogicOp.0);
+            out.push(rt.RenderTargetWriteMask);
+        }
+        put_u32(&mut out, self.sample_mask);
+        put_i32(&mut out, self.rasterizer.FillMode.0);
+        put_i32(&mut out, self.rasterizer.CullMode.0);
+        put_i32(&mut out, self.rasterizer.FrontCounterClockwise.0);
+        put_i32(&mut out, self.rasterizer.DepthBias);
+        put_u32(&mut out, self.rasterizer.DepthBiasClamp.to_bits());
+        put_u32(&mut out, self.rasterizer.SlopeScaledDepthBias.to_bits());
+        put_i32(&mut out, self.rasterizer.DepthClipEnable.0);
+        put_i32(&mut out, self.rasterizer.MultisampleEnable.0);
+        put_i32(&mut out, self.rasterizer.AntialiasedLineEnable.0);
+        put_u32(&mut out, self.rasterizer.ForcedSampleCount);
+        put_i32(&mut out, self.rasterizer.ConservativeRaster.0);
+        put_i32(&mut out, self.depth.DepthEnable.0);
+        put_i32(&mut out, self.depth.DepthWriteMask.0);
+        put_i32(&mut out, self.depth.DepthFunc.0);
+        put_i32(&mut out, self.depth.StencilEnable.0);
+        out.push(self.depth.StencilReadMask);
+        out.push(self.depth.StencilWriteMask);
+        for op in [self.depth.FrontFace, self.depth.BackFace] {
+            put_i32(&mut out, op.StencilFailOp.0);
+            put_i32(&mut out, op.StencilDepthFailOp.0);
+            put_i32(&mut out, op.StencilPassOp.0);
+            put_i32(&mut out, op.StencilFunc.0);
+        }
+        out.push(u8::from(self.depth_bounds));
+        put_u32(&mut out, self.inputs.len() as u32);
+        for (e, name) in self.inputs.iter().zip(&self.names) {
+            let bytes = name.as_bytes();
+            put_u32(&mut out, bytes.len() as u32);
+            out.extend_from_slice(bytes);
+            put_u32(&mut out, e.SemanticIndex);
+            put_i32(&mut out, e.Format.0);
+            put_u32(&mut out, e.InputSlot);
+            put_u32(&mut out, e.AlignedByteOffset);
+            put_i32(&mut out, e.InputSlotClass.0);
+            put_u32(&mut out, e.InstanceDataStepRate);
+        }
+        put_i32(&mut out, self.strip_cut.0);
+        put_i32(&mut out, self.topology.0);
+        put_u32(&mut out, self.targets.NumRenderTargets);
+        for fmt in &self.targets.RTFormats {
+            put_i32(&mut out, fmt.0);
+        }
+        put_i32(&mut out, self.depth_format.0);
+        put_u32(&mut out, self.samples.Count);
+        put_u32(&mut out, self.samples.Quality);
+        out
+    }
+
+    /// Decodes a [`GraphicsState`] previously written by [`Self::encode`].
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        use windows::core::BOOL;
+        struct Reader<'a>(&'a [u8]);
+        impl<'a> Reader<'a> {
+            fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+                let (head, rest) = self.0.split_at_checked(n)?;
+                self.0 = rest;
+                Some(head)
+            }
+            fn byte(&mut self) -> Option<u8> {
+                Some(self.take(1)?[0])
+            }
+            fn u32(&mut self) -> Option<u32> {
+                Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+            }
+            fn i32(&mut self) -> Option<i32> {
+                Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
+            }
+        }
+        let mut r = Reader(bytes);
+        let mut blend = D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: BOOL(r.i32()?),
+            IndependentBlendEnable: BOOL(r.i32()?),
+            RenderTarget: [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8],
+        };
+        for rt in &mut blend.RenderTarget {
+            *rt = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: BOOL(r.i32()?),
+                LogicOpEnable: BOOL(r.i32()?),
+                SrcBlend: D3D12_BLEND(r.i32()?),
+                DestBlend: D3D12_BLEND(r.i32()?),
+                BlendOp: D3D12_BLEND_OP(r.i32()?),
+                SrcBlendAlpha: D3D12_BLEND(r.i32()?),
+                DestBlendAlpha: D3D12_BLEND(r.i32()?),
+                BlendOpAlpha: D3D12_BLEND_OP(r.i32()?),
+                LogicOp: D3D12_LOGIC_OP(r.i32()?),
+                RenderTargetWriteMask: r.byte()?,
+            };
+        }
+        let sample_mask = r.u32()?;
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE(r.i32()?),
+            CullMode: D3D12_CULL_MODE(r.i32()?),
+            FrontCounterClockwise: BOOL(r.i32()?),
+            DepthBias: r.i32()?,
+            DepthBiasClamp: f32::from_bits(r.u32()?),
+            SlopeScaledDepthBias: f32::from_bits(r.u32()?),
+            DepthClipEnable: BOOL(r.i32()?),
+            MultisampleEnable: BOOL(r.i32()?),
+            AntialiasedLineEnable: BOOL(r.i32()?),
+            ForcedSampleCount: r.u32()?,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE(r.i32()?),
+        };
+        let depth_enable = BOOL(r.i32()?);
+        let depth_write_mask = D3D12_DEPTH_WRITE_MASK(r.i32()?);
+        let depth_func = D3D12_COMPARISON_FUNC(r.i32()?);
+        let stencil_enable = BOOL(r.i32()?);
+        let stencil_read_mask = r.byte()?;
+        let stencil_write_mask = r.byte()?;
+        let mut face = || -> Option<D3D12_DEPTH_STENCILOP_DESC> {
+            Some(D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: D3D12_STENCIL_OP(r.i32()?),
+                StencilDepthFailOp: D3D12_STENCIL_OP(r.i32()?),
+                StencilPassOp: D3D12_STENCIL_OP(r.i32()?),
+                StencilFunc: D3D12_COMPARISON_FUNC(r.i32()?),
+            })
+        };
+        let depth = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: depth_enable,
+            DepthWriteMask: depth_write_mask,
+            DepthFunc: depth_func,
+            StencilEnable: stencil_enable,
+            StencilReadMask: stencil_read_mask,
+            StencilWriteMask: stencil_write_mask,
+            FrontFace: face()?,
+            BackFace: face()?,
+        };
+        let depth_bounds = r.byte()? != 0;
+        let input_count = r.u32()? as usize;
+        if input_count > 64 {
+            return None;
+        }
+        let mut raw_inputs = Vec::with_capacity(input_count);
+        let mut names = Vec::with_capacity(input_count);
+        for _ in 0..input_count {
+            let name_len = r.u32()? as usize;
+            if name_len > 256 {
+                return None;
+            }
+            let name = CString::new(r.take(name_len)?).ok()?;
+            let elem = (
+                r.u32()?,
+                DXGI_FORMAT(r.i32()?),
+                r.u32()?,
+                r.u32()?,
+                D3D12_INPUT_CLASSIFICATION(r.i32()?),
+                r.u32()?,
+            );
+            names.push(name);
+            raw_inputs.push(elem);
+        }
+        let inputs = raw_inputs
+            .into_iter()
+            .zip(&names)
+            .map(
+                |((sem_idx, fmt, slot, off, cls, step), name)| D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR(name.as_ptr().cast()),
+                    SemanticIndex: sem_idx,
+                    Format: fmt,
+                    InputSlot: slot,
+                    AlignedByteOffset: off,
+                    InputSlotClass: cls,
+                    InstanceDataStepRate: step,
+                },
+            )
+            .collect();
+        let strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(r.i32()?);
+        let topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(r.i32()?);
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: r.u32()?,
+            RTFormats: [DXGI_FORMAT_UNKNOWN; 8],
+        };
+        for fmt in &mut targets.RTFormats {
+            *fmt = DXGI_FORMAT(r.i32()?);
+        }
+        let depth_format = DXGI_FORMAT(r.i32()?);
+        let samples = DXGI_SAMPLE_DESC {
+            Count: r.u32()?,
+            Quality: r.u32()?,
+        };
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(GraphicsState {
+            blend,
+            sample_mask,
+            rasterizer,
+            depth,
+            depth_bounds,
+            inputs,
+            names,
+            strip_cut,
+            topology,
+            targets,
+            depth_format,
+            samples,
+        })
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {

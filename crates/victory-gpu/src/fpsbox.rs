@@ -582,8 +582,7 @@ pub(crate) fn draw(
     };
     let packed = PACKED.load(Ordering::Relaxed);
     let stats = Stats::unpack(packed);
-    let waiting = crate::pipeline::making();
-    let peak = waiting;
+    let (waiting, peak) = crate::pipeline::compile_progress();
     if stats.is_none() && waiting == 0 {
         return;
     }

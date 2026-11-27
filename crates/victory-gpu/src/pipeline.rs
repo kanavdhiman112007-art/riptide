@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -341,14 +341,37 @@ pub(crate) fn builder_runs() -> bool {
     if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
         return false;
     }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
         return false;
     }
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    let todo: Vec<Arc<make::Pending>> = b.pipelines.clone();
+    let count = todo.len();
+    drop(b);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().saturating_sub(2).clamp(2, 12))
+        .min(count.max(1));
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let missing_list: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(p) = todo.get(i) else { break };
+                if !make::now(p) {
+                    missing_list
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(make::hashes(p));
+                }
+            });
+        }
+    });
+    let missing = missing_list.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
@@ -362,10 +385,11 @@ pub(crate) fn builder_runs() -> bool {
     b.off = 0;
     tracing::info!(
         pipelines = b.pipelines.len(),
+        threads,
         "the ray-tracing structure builder runs: all of its programs have host pipelines"
     );
-    b.whole = true;
-    true
+    b.whole = b.pipelines.len() == count;
+    b.whole
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -672,9 +696,14 @@ fn hand_out(
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
-        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-        b.pipelines.push(host.clone());
-        b.whole = false;
+        {
+            let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+            b.pipelines.push(host.clone());
+            b.whole = false;
+        }
+        if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+            make::early_builder(&host);
+        }
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -885,6 +914,22 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+}
+
+#[cfg(windows)]
+mod precompile;
+
+/// Pre-compiles saved early shaders and host pipelines into the pipeline
+/// library before the title starts executing (`VICTORY_PRECOMPILE=0` skips).
+#[cfg(windows)]
+pub fn precompile_early() {
+    precompile::run();
+}
+
+/// Shader/pipeline compilation queue progress `(waiting, peak)` for the HUD.
+#[cfg(windows)]
+pub(crate) fn compile_progress() -> (u64, u64) {
+    make::progress()
 }
 
 #[cfg(test)]
