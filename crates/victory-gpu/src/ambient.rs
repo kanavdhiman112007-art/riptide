@@ -51,12 +51,23 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Resolves the traced reflections (held to ambient when RT is off so eyes,
+    /// glasses, and indoor window panes do not mirror the open sky cube).
+    Reflect,
+    /// Computes the camera's auto-exposure (`PS_CalculateExposure`): read once
+    /// per frame so the indirect-light fill scales naturally across daylight,
+    /// shaded golden-hour alleys, indoor rooms, and night.
+    Exposure,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_ScreenProbes_TemporalResolve") {
+    if has(b"PS_CalculateExposure") {
+        Some(Role::Exposure)
+    } else if has(b"CS_TemporalResolve2_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::Reflect)
+    } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
@@ -75,6 +86,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the reflections' resolves write them: the first of these places that
+/// holds a 2D R32_UINT (R9G9B9E5) image.
+pub(crate) const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -140,11 +154,12 @@ pub(crate) fn on() -> bool {
 
 /// The title's leftover light is kept between these multiples of the
 /// estimate: with rays, the band's; without, at least the estimate and at
-/// most four times it.
+/// most 1.5x it (tightened from 4.0x so uninitialized screen-probe tiles can
+/// never punch bright blocky artifacts into faces, water, or trees).
 fn bounds() -> (f32, f32) {
     match rt_band() {
         Some(b) if crate::pipeline::builder_runs() => (b.least, b.most),
-        _ => (1.0, 4.0),
+        _ => (1.0, 1.5),
     }
 }
 
@@ -155,6 +170,34 @@ fn air() -> f32 {
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
         set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
+}
+
+/// The most an RT-OFF reflection may hold, as a multiple of the local ambient
+/// (`VICTORY_AMBIENT_REFLECT=<multiple>`; `0` or `off`: the title's own;
+/// unset: `1.0`). Prevents glowing white corneas, glasses, and indoor windows
+/// when the BVH builder is off.
+const REFLECT: f32 = 1.0;
+
+fn parse_reflect(set: &str) -> f32 {
+    let set = set.trim();
+    if set.is_empty() {
+        return REFLECT;
+    }
+    set.parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn reflect() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let held = std::env::var("VICTORY_AMBIENT_REFLECT").map_or(REFLECT, |v| parse_reflect(&v));
+        if held > 0.0 && set() != Set::Off && !crate::pipeline::builder_runs() {
+            tracing::info!(
+                held,
+                "reflections held to a multiple of the light around (VICTORY_AMBIENT_REFLECT)"
+            );
+        }
+        held
     })
 }
 
@@ -246,20 +289,34 @@ fn shade() -> [f32; 2] {
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS_EXP "DescriptorTable(SRV(t0)), UAV(u1)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define FINE_AT (2 * CELLS + 1)
+#define EXP_AT (FINE_AT + PX * PY)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
 };
+#ifdef EXP
+Texture2D<float4> exposure_tex : register(t0);
+RWStructuredBuffer<float4> cells : register(u1);
+[RootSignature(RS_EXP)]
+[numthreads(1, 1, 1)]
+void keep_exp() {
+    cells[EXP_AT] = exposure_tex.Load(int3(0, 0, 0));
+}
+#else
 Texture2D<float> depth : register(t0);
-// Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are.
+// Cells: [0..CELLS) coarse radiance, [CELLS] slow mean + jump age,
+// [CELLS+1..2*CELLS+1) coarse world positions,
+// [FINE_AT..FINE_AT+PX*PY) fine 160x90 screen-space HDR radiance for local SSGI,
+// [EXP_AT] latest camera exposure from PS_CalculateExposure (x = linear exp).
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -292,6 +349,24 @@ void keep(uint3 at : SV_DispatchThreadID) {
         sum += c / max(1.0, dot(c, LUMA) / 20.0);
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+}
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void keep_fine(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= PX || at.y >= PY) return;
+    uint w, h;
+    radiance.GetDimensions(w, h);
+    float3 sum = 0;
+    for (uint y = 0; y < 2; y++) for (uint x = 0; x < 2; x++) {
+        uint2 p = min(
+            uint2((float2(at.xy) + (float2(x, y) + 0.5) * 0.5) * float2(w, h) / float2(PX, PY)),
+            uint2(w - 1, h - 1)
+        );
+        float3 c = max(radiance[p], 0.0);
+        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        sum += c / max(1.0, dot(c, LUMA) / 14.0);
+    }
+    cells[FINE_AT + at.y * PX + at.x] = float4(sum * 0.25, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -371,12 +446,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float far = float(at.z) / float(d);
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
+    if (any(isnan(c)) || any(isinf(c))) {
+        scattered[at] = 0.0;
+        return;
+    }
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
 #endif
 
-#ifdef RAISE
+#if defined(RAISE) || defined(HOLD)
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
@@ -390,6 +469,49 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#endif
+
+#ifdef HOLD
+// Hold RT-OFF reflections to a multiple of the lifted local ambient so eyes,
+// glasses, and indoor window panes do not show the open outdoor sky cube.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    light.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float3 around = float3(1.0, 0.98, 0.94) * constant;
+    if (constant <= 0.0) {
+        float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        around = 0;
+        for (int k = 0; k < 4; k++) {
+            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+            uint at0 = (q.y * PX + q.x) * 3;
+            around += b.x * b.y * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        }
+        around = lerp(around, cells[CELLS].rgb, 0.25);
+        float cam_exp = cells[EXP_AT].x;
+        float inv_exp = cam_exp > 1e-6 ? clamp(0.010 / cam_exp, 0.5, 4.5) : 1.0;
+        float al = dot(around, LUMA);
+        float ag = 4.2 / (1.0 + 1.4 * al / inv_exp);
+        float lit = smoothstep(0.008, 0.06, al);
+        around = max(around * ag, float3(0.95, 0.87, 0.75) * (inv_exp * lit)) * level;
+    }
+    float top = most * dot(around, LUMA);
+    float3 c = unpack(light[at.xy]);
+    if (any(isnan(c)) || any(isinf(c))) {
+        light[at.xy] = 0;
+        return;
+    }
+    float has = dot(c, LUMA);
+    if (has > top) light[at.xy] = pack(c * (top / max(has, 1e-6)));
+}
+#endif
+
+#ifdef RAISE
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -403,22 +525,50 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // Horizon-based GTAO + local screen-space ray-marched bounce (SSGI) in
+    // 4 slices x 3 steps = 12 depth taps.
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+    float3 ssgi = 0.0;
+    float ssgi_w = 0.0;
+    float ao_r = max(radius, 0.6);
+    float bounce_r = max(ao_r * 3.0, 1.8);
+    float px = min(bounce_r * size.y / (2.0 * tan_y * c.z), 160.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-        float sum = 0.0;
-        const int N = 12;
-        for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
-            float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+        float occ = 0.0;
+        const float steps[3] = { 0.22, 0.54, 1.0 };
+        for (int s = 0; s < 4; s++) {
+            float a = (s + noise) * 1.5707963;
+            float2 dir = float2(cos(a), sin(a));
+            float max_h = 0.0;
+            for (int k = 0; k < 3; k++) {
+                float2 off = dir * (steps[k] * px);
+                int2 sp = clamp(p + int2(round(off)), int2(0, 0), int2(size) - 1);
+                float3 s_pos = seen(sp, size);
+                if (s_pos.z >= 400.0) continue;
+                float3 v = s_pos - c;
+                float vv = dot(v, v);
+                float inv_d = rsqrt(vv + 1e-6);
+                float over = dot(v, n) - 0.004 * c.z - 0.005;
+                if (over > 0.0) {
+                    float cos_t = saturate(over * inv_d);
+                    float ao_fall = saturate(1.0 - vv / (ao_r * ao_r * 2.25));
+                    max_h = max(max_h, cos_t * ao_fall);
+                    float b_fall = saturate(1.0 - vv / (bounce_r * bounce_r));
+                    if (b_fall > 0.01) {
+                        uint2 fp = min(uint2((float2(sp) + 0.5) / size * float2(PX, PY)), uint2(PX - 1, PY - 1));
+                        float3 rad = cells[FINE_AT + fp.y * PX + fp.x].rgb;
+                        float w_b = cos_t * b_fall;
+                        ssgi += rad * w_b;
+                        ssgi_w += w_b;
+                    }
+                }
+            }
+            occ += max_h;
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
+        // Grounded crevices without crushing shadowed faces under hat brims to black.
+        float ao_raw = saturate(1.0 - strength * 0.72 * (occ * 0.25));
+        open = lerp(0.30, 1.0, ao_raw);
     }
     float3 found;
     if (constant > 0.0) {
@@ -445,18 +595,45 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float3 sh = all + 1.15 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    sh = clamp(sh, 0.25 * all, 2.2 * all);
+    float3 env = lerp(sh, cells[CELLS].rgb, 0.25);
+    // Exposure-normalized diffuse bounce calibrated against GTA VI's live
+    // camera exposure (`PS_CalculateExposure`): scales naturally across sunlit
+    // exteriors (-11 EV), shaded golden-hour alleys (-8 EV -> ~2.0 pre-exposed
+    // indirect skylight matching console), warm interiors (-6.6 EV -> ~1.0),
+    // and dark nights/fades (fading smoothly to 0 below env_l = 0.008).
+    float cam_exp = cells[EXP_AT].x;
+    float inv_exp = cam_exp > 1e-6 ? clamp(0.010 / cam_exp, 0.5, 4.5) : 1.0;
+    float env_l = dot(env, LUMA);
+    float gain = 4.2 / (1.0 + 1.4 * env_l / inv_exp);
+    float3 hemi = lerp(float3(0.95, 0.90, 0.84), float3(0.96, 1.02, 1.10), saturate(n.y * 0.5 + 0.5));
+    float3 bounce = ssgi_w > 1e-4 ? (ssgi / max(ssgi_w, 1.0)) * 0.90 : 0.0;
+    float lit = smoothstep(0.008, 0.06, env_l);
+    float3 scene_tint = clamp(env / max(env_l, 1e-4), 0.5, 1.5);
+    float3 sky_tint = lerp(float3(1.06, 0.96, 0.82), scene_tint, 0.40);
+    float3 floor_fill = sky_tint * (0.95 * inv_exp * lit) * hemi;
+    found = (max(env * gain * hemi, floor_fill) * open + bounce * 0.65) * level;
     float3 was = unpack(light[p]);
+    if (any(isnan(was)) || any(isinf(was))) was = 0.0;
     float left = dot(was, LUMA);
-    // Magenta (green far below red and blue) is what the probes' memory held, not light.
+    // Reject corrupted screen-probe memory tiles.
+    float wmax = max(was.r, max(was.g, was.b));
+    float wmin = min(was.r, min(was.g, was.b));
+    // Always reject magenta probe garbage (both RT-ON and RT-OFF).
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // What the program left counts as far as it can be true: the sky's light
-    // outdoors, not the blocks of other memory.
-    // For `fresh` seconds after the light around jumped (a new room) the
-    // title's leftover counts for no more than the estimate, then up to
-    // `most` times it again: its history holds the place before.
+    // With RT OFF (`least >= 0.99`), also reject yellow, teal/cyan, and neon
+    // green uninitialized screen-probe tiles and soften surviving sky light.
+    if (least >= 0.99) {
+        if (wmax > 0.01 && wmin < 0.30 * wmax) {
+            was = 0.0;
+        } else {
+            float wl = dot(was, LUMA);
+            was = lerp(was, wl.xxx, 0.30);
+        }
+    }
+    // What the program left counts as far as it can be true: smooth sky light
+    // outdoors, not the blocks of uninitialized probe memory.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
@@ -472,23 +649,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
 }
 #endif
+#endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer (coarse + slow mean + positions + 160x90 fine
+/// screen-space HDR radiance grid + 1 latest camera exposure float4).
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+const FINE_CELLS: u64 = 160 * 90;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + FINE_CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 /// Where the slow mean is among the cells (float4s).
 pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
 struct Pass {
     root: ID3D12RootSignature,
+    exp_root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
+    keep_fine: ID3D12PipelineState,
+    keep_exp: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
+    hold: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -516,20 +700,38 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         }
     };
     let keep = pipeline("KEEP", s!("keep"))?;
+    let keep_fine = pipeline("KEEP", s!("keep_fine"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
+    let hold = pipeline("HOLD", s!("hold"))?;
+    let exp_code = crate::host::compile(&format!("#define EXP\n{SOURCE}"), s!("keep_exp"), s!("cs_5_1"))?;
+    // SAFETY: self-contained root signature inside `exp_code`.
+    let (exp_root, keep_exp) = unsafe {
+        let exp_root: ID3D12RootSignature = device.CreateRootSignature(0, &exp_code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&exp_root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: exp_code.as_ptr().cast(), BytecodeLength: exp_code.len() },
+            ..Default::default()
+        };
+        let keep_exp = device.CreateComputePipelineState(&desc)?;
+        (exp_root, keep_exp)
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
+        exp_root,
         keep,
+        keep_fine,
+        keep_exp,
         mean,
         place,
         gather,
         raise,
         air,
+        hold,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -596,10 +798,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Reflect && (reflect() == 0.0 || crate::pipeline::builder_runs()) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
+        if *said < 6 {
             *said += 1;
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
@@ -617,7 +822,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.size[1];
     words[8] = follow(role).to_bits();
     let (least, most) = bounds();
-    words[9] = most.to_bits();
+    words[9] = if role == Role::Reflect { reflect() } else { most }.to_bits();
     words[15] = least.to_bits();
     words[10] = air().to_bits();
     words[11] = u32::from(crate::lightprobe::on());
@@ -645,10 +850,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
+                run(&pass.keep_fine, 20, 23, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Reflect => run(&pass.hold, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
+            Role::Exposure => {}
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -657,6 +865,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
+    }
+    true
+}
+
+/// Captures the latest 1x1 camera exposure after `PS_CalculateExposure` so
+/// `raise` and `hold` normalize indirect skylight fill across outdoor daylight,
+/// shaded alleys, indoor rooms, and night (1 GPU thread, zero CPU readback).
+pub(crate) fn after_exposure(list: &HostList, before: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+    if !on() {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    list.keep(&pass.cells);
+    let l = &list.list;
+    // SAFETY: an open list with the view heap set; `before` is a live SRV that
+    // `PS_CalculateExposure` just read; `pass.cells` is kept on the list.
+    unsafe {
+        l.SetComputeRootSignature(&pass.exp_root);
+        l.SetComputeRootDescriptorTable(0, before);
+        l.SetComputeRootUnorderedAccessView(1, pass.cells.GetGPUVirtualAddress());
+        l.SetPipelineState(&pass.keep_exp);
+        l.Dispatch(1, 1, 1);
+        uav_barrier(l);
     }
     true
 }
@@ -673,6 +906,10 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+        assert_eq!(parse_reflect(""), REFLECT);
+        assert_eq!(parse_reflect("off"), 0.0);
+        assert_eq!(parse_reflect("0"), 0.0);
+        assert_eq!(parse_reflect("1.5"), 1.5);
     }
 
     #[test]
@@ -691,6 +928,9 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
+        assert_eq!(role(b"CS_TemporalResolve2_Opaque_FrameStatistics_357e0818"), Some(Role::Reflect));
+        assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Reflect));
+        assert_eq!(role(b"PS_CalculateExposure_a1b2c3d4"), Some(Role::Exposure));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

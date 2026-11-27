@@ -396,6 +396,7 @@ struct BakeSources {
     records: (u32, u32),
     textures: Vec<(u32, u64)>,
     ready: u32,
+    ready_slots: Vec<u32>,
     queued: Vec<u32>,
     unmade: Vec<u32>,
     other: u32,
@@ -2607,6 +2608,9 @@ impl State {
             }
             if host.texture_slot_made_from(index, handle) {
                 sources.ready += 1;
+                if matches!(crate::descriptor::view(handle), Some(View::Placed(false, ..))) {
+                    sources.ready_slots.push(index);
+                }
             } else if let Some(View::Placed(false, resource, desc)) = crate::descriptor::view(handle)
                 && crate::texture::mapped_bytes(
                     (u64::from(desc[10]) | u64::from(desc[11]) << 32) as *const u8,
@@ -2770,10 +2774,23 @@ impl State {
                 let sourced_skipped = false;
                 if let Some(s) = &sources
                     && source_mode == BakeMode::Upload
-                    && (!s.queued.is_empty() || !s.unmade.is_empty())
+                    && (!s.queued.is_empty() || !s.unmade.is_empty() || !s.ready_slots.is_empty())
                 {
                     host.texture_slots_requeue(&s.unmade, frame);
-                    let wanted: Vec<u32> = s.queued.iter().chain(&s.unmade).copied().collect();
+                    // Also force an immediate digest verification on already-uploaded
+                    // placed source textures: if the title silently reused that memory
+                    // for a new ped's face/skin, re-upload before the one-shot bake
+                    // permanently bakes rainbow BC blocks onto the character.
+                    if !s.ready_slots.is_empty() {
+                        host.texture_slots_requeue_now(&s.ready_slots, frame);
+                    }
+                    let wanted: Vec<u32> = s
+                        .queued
+                        .iter()
+                        .chain(&s.unmade)
+                        .chain(&s.ready_slots)
+                        .copied()
+                        .collect();
                     PASS_SOURCES.set(Some(wanted));
                     PASS_SOURCED.set([0; 4]);
                     PASS_BUDGET.set(Some((left.max(500), source_limit, true)));
@@ -3642,6 +3659,12 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.after_dispatch(list, p);
+    }
+
+    /// What follows a dispatch of `p`, direct or indirect: the stand-in for
+    /// the indirect light and the light probe.
+    fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3657,27 +3680,36 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
-        let at = match role {
-            Role::Resolve => LIGHT,
-            Role::Radiance => RADIANCE,
-            Role::Air => AIR,
+        let image = match role {
+            Role::Resolve => entry(ResourceType::Uav, LIGHT),
+            Role::Radiance => entry(ResourceType::Uav, RADIANCE),
+            Role::Air => entry(ResourceType::Uav, AIR),
+            Role::Reflect => REFLECTIONS.iter().find_map(|&at| {
+                entry(ResourceType::Uav, at)
+                    .filter(|(d, _)| d.Format.0 == 42 && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+            }),
+            Role::Exposure => return false,
         };
-        let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Reflect => image,
+            Role::Exposure => return false,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = match role {
+            Role::Resolve | Role::Reflect => 42,
+            Role::Radiance | Role::Air => 26,
+            Role::Exposure => return false,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
@@ -4742,9 +4774,30 @@ impl State {
             self.batch = None;
         }
         if let Some(p) = p
+            && crate::ambient::on()
+            && p.stages.iter().any(|s| s.shader.ambient == Some(crate::ambient::Role::Exposure))
+        {
+            self.ambient_exposure(list, p);
+        }
+        if let Some(p) = p
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.light_probe(list, p, false);
+        }
+    }
+
+    /// Captures the 1x1 camera exposure after `PS_CalculateExposure` for
+    /// [`crate::ambient`] exposure-normalized indirect lighting.
+    fn ambient_exposure(&mut self, list: &HostList, p: &HostPipeline) {
+        let Some(stage) = p.stages.iter().find(|s| s.shader.ambient == Some(crate::ambient::Role::Exposure)) else {
+            return;
+        };
+        let t = stage.translated();
+        if let Some(before) = self.table_handle(t, false, ResourceType::Srv, crate::lightprobe::BEFORE)
+            && crate::ambient::after_exposure(list, before)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
         }
     }
 
@@ -5074,6 +5127,7 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.after_dispatch(list, p);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

@@ -1367,6 +1367,23 @@ impl TextureQueue {
         }
     }
 
+    /// Forces already-uploaded skin-bake source slots to be re-verified right
+    /// now so silently overwritten title memory (reused placed addresses) is
+    /// caught and re-uploaded before a one-shot skin-bake draw bakes it into
+    /// a character's permanent face/body atlas.
+    fn requeue_verify_now(&mut self, indices: &[u32], frame: u64) {
+        for &index in indices {
+            match self.slots.get_mut(&index) {
+                Some(w) if w.checked.2 == 0 => {
+                    w.due = w.due.min(frame);
+                }
+                _ => {
+                    self.written(index, frame, frame, false);
+                }
+            }
+        }
+    }
+
     /// The memory slot `index`'s texture lies in was mapped, unmapped or
     /// written in `frame`: the slot is looked at from frame `due` as one
     /// written now, whatever was known of it (a pass at work on it does
@@ -2202,6 +2219,11 @@ impl HostHeap {
     /// See [`TextureQueue::requeue`].
     pub(crate) fn texture_slots_requeue(&self, indices: &[u32], frame: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue(indices, frame);
+    }
+
+    /// See [`TextureQueue::requeue_verify_now`].
+    pub(crate) fn texture_slots_requeue_now(&self, indices: &[u32], frame: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).requeue_verify_now(indices, frame);
     }
 
     /// Whether a completed bake covered this heap and there are no pending memory notes.
