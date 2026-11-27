@@ -236,6 +236,18 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether upload memory (the PC's, read by the card) is waited for too
+/// (`VICTORY_WAIT_RESIDENT_UPLOAD=1`; off: made resident, not waited for).
+/// Only lists recorded after it is made name it, and those are sent after
+/// it: the system's mapping work goes ahead of them on the card, as for
+/// any memory made resident. The CPU wait was 41 of the 53 s of stalls in
+/// a 5-minute session (13,867 new scratch chunks, up to 1.7 s each under
+/// host memory pressure).
+fn wait_resident_upload() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| wait_resident() && std::env::var_os("VICTORY_WAIT_RESIDENT_UPLOAD").is_some_and(|v| v == "1"))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -9812,7 +9824,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if wait_resident_upload() { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -9820,7 +9832,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident_at(&self.device, b, ResSite::Upload)?;
+                    if wait_resident_upload() {
+                        resident_at(&self.device, b, ResSite::Upload)?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
