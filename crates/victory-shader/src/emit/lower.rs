@@ -14165,6 +14165,57 @@ impl<'a> Lower<'a> {
         live
     }
 
+    fn lane_edge(&self, q: usize, b: usize) -> Vec<(Bool, bool)> {
+        let st = self.x.st;
+        let mut conditions = vec![(st.reach[q], true)];
+        if let LaneExit::Branch { when, taken, not_taken } = st.exits[q]
+            && !st.wide.contains(&q) && taken != not_taken
+        {
+            conditions.push((when, taken == b));
+        }
+        conditions
+    }
+
+    fn uniform_join(&self, b: usize) -> bool {
+        let st = self.x.st;
+        self.x.p.blocks[b].preds.iter().all(|&q| {
+            if self.block[q].is_none() || st.wide.contains(&q) {
+                return true;
+            }
+            match st.exits[q] {
+                LaneExit::Branch { when, taken, not_taken } if taken != not_taken =>
+                    st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))),
+                _ => true,
+            }
+        })
+    }
+
+    /// Whether, at a per-lane join `b` of a lane mask whose register holds
+    /// data along edge `n`, some edge brings a mask and no lane taking edge
+    /// `n` is in any of them (a compare inside a region those lanes skip).
+    /// The console wave runs one path: on a mask edge, the lanes of edge `n`
+    /// read their bit of that mask, 0. The compiler merges no value for them,
+    /// so it holds none for them either where the whole wave skips (the data
+    /// there is a reused register): 0 is theirs.
+    fn no_mask_lane_on_edge(&self, b: usize, args: &[Value], n: usize) -> bool {
+        let st = self.x.st;
+        let preds = &self.x.p.blocks[b].preds;
+        let on_n = self.lane_edge(preds[n], b);
+        let mut some = false;
+        for (k, arg) in args.iter().enumerate() {
+            let Some(&m) = st.masks.get(arg).filter(|_| k != n) else {
+                continue;
+            };
+            some = true;
+            let mut lanes = on_n.clone();
+            lanes.push((m, true));
+            if st.bools.meet(&lanes) {
+                return false;
+            }
+        }
+        some
+    }
+
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         // Lane-mask joins first (what an edge brings may ask for more joins,
@@ -14182,7 +14233,12 @@ impl<'a> Lower<'a> {
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
+                let x = match self.boolean(args[n], qb) {
+                    Ok(x) => x,
+                    Err(_) if !self.uniform_join(b)
+                        && self.no_mask_lane_on_edge(b, &phi.args, n) => self.s.m.bool(false),
+                    Err(why) => return Err(unsupported(offset, why)),
+                };
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
