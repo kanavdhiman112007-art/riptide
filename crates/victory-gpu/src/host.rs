@@ -266,6 +266,39 @@ fn card_not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident_card() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// How evenly real frames reach the screen, said every five seconds: the
+/// gaps between the host's presents (median, 95th percentile, longest) and
+/// their spread. Frame generation inserts frames between real ones, so its
+/// smoothness follows these gaps.
+fn present_pacing() {
+    static GAPS: Mutex<(Option<std::time::Instant>, Vec<f32>, Option<std::time::Instant>)> = Mutex::new((None, Vec::new(), None));
+    let now = std::time::Instant::now();
+    let mut g = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = g.0 {
+        let ms = (now - last).as_secs_f32() * 1000.0;
+        g.1.push(ms);
+    }
+    g.0 = Some(now);
+    let since = *g.2.get_or_insert(now);
+    if now - since < std::time::Duration::from_secs(5) || g.1.len() < 10 {
+        return;
+    }
+    let mut gaps = std::mem::take(&mut g.1);
+    g.2 = Some(now);
+    drop(g);
+    gaps.sort_by(f32::total_cmp);
+    let n = gaps.len();
+    let mean = gaps.iter().sum::<f32>() / n as f32;
+    let spread = (gaps.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / n as f32).sqrt();
+    tracing::info!(
+        "present pacing: {n} real frames, gap median {:.1} ms, p95 {:.1} ms, longest {:.1} ms, spread {:.1} ms",
+        gaps[n / 2],
+        gaps[(n * 95 / 100).min(n - 1)],
+        gaps[n - 1],
+        spread
+    );
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -10706,6 +10739,7 @@ impl Host {
             };
             let status = p.swap_chain.Present(0, present_flags);
             let _ = crate::streamline::after_present(sl_token, status.is_ok());
+            present_pacing();
             crate::fpsbox::note_host_present(frame);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]

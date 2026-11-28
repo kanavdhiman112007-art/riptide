@@ -236,6 +236,15 @@ pub(crate) fn record(
     let lat_cnt = LAT_COUNT.swap(0, Ordering::Relaxed);
     let measured_ms = (lat_cnt > 0).then(|| lat_sum as f64 / lat_cnt as f64 / 1000.0);
     let latency = compute_latency_ms(measured_ms, base_ms, gpu_busy, async_gpu, fg_mult);
+    {
+        // For the run logs: the same latency the overlay shows, every 5 s.
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if let Some(lat) = latency
+            && SAID.fetch_add(1, Ordering::Relaxed) % 5 == 0
+        {
+            tracing::info!(fps, base_ms, fg_mult, latency_ms = lat, "overlay latency");
+        }
+    }
     if !on() || !fps.is_finite() || fps < 0.0 {
         return latency;
     }

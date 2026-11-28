@@ -91,6 +91,8 @@ const PCL_PRESENT_END: u32 = 5;
 // DLSSGMode & DLSSGFlags (`sl_dlss_g.h`).
 const DLSSG_MODE_OFF: u32 = 0;
 const DLSSG_MODE_ON: u32 = 1;
+/// DLSS 4.5 Dynamic Multi Frame Generation (Streamline 2.14+, `DLSSGOptions` v5).
+const DLSSG_MODE_DYNAMIC: u32 = 3;
 const DLSSG_FLAG_DYNAMIC_RES: u32 = 1 << 1;
 const DLSSG_FLAG_RETAIN_RESOURCES: u32 = 1 << 3;
 
@@ -660,6 +662,10 @@ struct DlssgOptions {
     on_error_callback: Option<unsafe extern "C" fn(*const i32)>,
     b_reserved15: u8,
     queue_parallelism_mode: u32,
+    // kStructVersion4 (Streamline 2.14): read only when the version says so.
+    enable_user_interface_recomposition: u8,
+    // kStructVersion5: the target for `DLSSG_MODE_DYNAMIC` (0: the display's rate).
+    dynamic_target_frame_rate: f32,
 }
 
 impl DlssgOptions {
@@ -684,6 +690,8 @@ impl DlssgOptions {
             on_error_callback: Some(dlssg_api_error_cb),
             b_reserved15: SL_INVALID_BOOL,
             queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: 0,
+            dynamic_target_frame_rate: 0.0,
         }
     }
 }
@@ -763,7 +771,9 @@ const _: () = {
     assert!(offset_of!(DlssOptions, use_auto_exposure) == 84);
     assert!(size_of::<DlssOptimalSettings>() == 64);
     assert!(size_of::<DlssState>() == 40);
-    assert!(size_of::<DlssgOptions>() == 112);
+    assert!(size_of::<DlssgOptions>() == 120);
+    assert!(offset_of!(DlssgOptions, enable_user_interface_recomposition) == 112);
+    assert!(offset_of!(DlssgOptions, dynamic_target_frame_rate) == 116);
     assert!(offset_of!(DlssgOptions, on_error_callback) == 96);
     assert!(offset_of!(DlssgOptions, queue_parallelism_mode) == 108);
     assert!(size_of::<DlssgState>() == 80);
@@ -1328,6 +1338,82 @@ fn parse_preset(val: Option<&str>) -> u32 {
         None | Some("" | "j" | "10" | "transformer") => 10,
         _ => 10,
     }
+}
+
+/// DLSS 4.5 Dynamic Multi Frame Generation (`VICTORY_DLSS_FG_DYNAMIC=1`):
+/// `DLSSG_MODE_DYNAMIC`, the driver choosing the multiplier up to
+/// `VICTORY_DLSS_FG` for `VICTORY_DLSS_FG_TARGET_FPS` (0 or unset: the
+/// display's rate). Needs Streamline 2.14+ in `VICTORY_STREAMLINE_DIR`.
+fn fg_dynamic_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DLSS_FG_DYNAMIC").is_some_and(|v| v == "1"))
+}
+
+/// The frame rate on screen that frame generation aims at
+/// (`VICTORY_DLSS_FG_TARGET_FPS=<fps>`, unset: the fixed multiplier of
+/// `VICTORY_DLSS_FG`). With it, `VICTORY_DLSS_FG` is the most frames a real
+/// one may become, and [`dynamic_gen`] picks the multiplier per moment.
+fn fg_target_fps() -> Option<f32> {
+    static TARGET: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        std::env::var("VICTORY_DLSS_FG_TARGET_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0)
+    })
+}
+
+/// Frames to generate per real frame (multiplier - 1, at most `ceiling`):
+/// with a target ([`fg_target_fps`]), the multiplier nearest to target / real
+/// frame rate, the real rate measured between presents (smoothed); a new
+/// multiplier is taken once it has been the choice for 20 frames in a row.
+fn dynamic_gen(ceiling: u32) -> u32 {
+    let ceiling = ceiling.max(1);
+    if fg_dynamic_native() {
+        return ceiling;
+    }
+    let Some(target) = fg_target_fps() else {
+        return ceiling;
+    };
+    // (last present, smoothed real frame time in ms, current, candidate, its streak)
+    static DYN: Mutex<(Option<std::time::Instant>, f32, u32, u32, u32)> = Mutex::new((None, 0.0, 0, 0, 0));
+    let now = std::time::Instant::now();
+    let mut d = DYN.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, ema, cur, cand, streak) = &mut *d;
+    if let Some(at) = *last {
+        let ms = (now - at).as_secs_f32() * 1000.0;
+        if ms > 0.0 && ms < 1000.0 {
+            *ema = if *ema == 0.0 { ms } else { *ema * 0.9 + ms * 0.1 };
+        }
+    }
+    *last = Some(now);
+    if *cur == 0 {
+        *cur = 1;
+    }
+    if *ema > 0.0 {
+        let real_fps = 1000.0 / *ema;
+        let want = ((target / real_fps).round() as u32).saturating_sub(1).clamp(1, ceiling);
+        if want == *cur {
+            *streak = 0;
+        } else if want == *cand {
+            *streak += 1;
+            if *streak >= 20 {
+                tracing::info!(
+                    real_fps = format_args!("{real_fps:.1}"),
+                    from = *cur + 1,
+                    to = want + 1,
+                    target,
+                    "NVIDIA DLSS-G: dynamic multiplier"
+                );
+                *cur = want;
+                *streak = 0;
+            }
+        } else {
+            *cand = want;
+            *streak = 1;
+        }
+    }
+    (*cur).clamp(1, ceiling)
 }
 
 fn parse_fg_multiplier(val: Option<&str>) -> u32 {
@@ -2932,7 +3018,7 @@ pub(crate) fn prepare_present(
             }
 
             let max_gen = rt.dlssg_max_gen.load(Ordering::Acquire).max(1);
-            let num_gen = (rt.cfg.fg_multiplier - 1).clamp(1, max_gen);
+            let num_gen = dynamic_gen((rt.cfg.fg_multiplier - 1).clamp(1, max_gen));
             // Omit `DLSSG_FLAG_FULLSCREEN_MENU_DETECTION`: Series S's 4K UI overlay
             // does not match the 1080p backbuffer (`ui_alpha=false`), so menu
             // detection falsely suppresses FG as soon as gameplay HUD appears.
@@ -2942,6 +3028,13 @@ pub(crate) fn prepare_present(
                 flags |= DLSSG_FLAG_DYNAMIC_RES;
             }
             let mut opts = DlssgOptions::new(DLSSG_MODE_ON, num_gen, flags);
+            if fg_dynamic_native() {
+                // The driver picks the multiplier, up to `num_frames_to_generate`.
+                opts.mode = DLSSG_MODE_DYNAMIC;
+                opts.base.struct_version = 5;
+                opts.num_frames_to_generate = (rt.cfg.fg_multiplier - 1).clamp(1, max_gen);
+                opts.dynamic_target_frame_rate = fg_target_fps().unwrap_or(0.0);
+            }
             if p.dynamic_res {
                 opts.dynamic_res_width = p.dynamic_res_target[0];
                 opts.dynamic_res_height = p.dynamic_res_target[1];
@@ -3071,6 +3164,14 @@ pub(crate) fn before_present_call(tok: Option<&PresentToken>) {
 /// presented frame count, and runs `slReflexSleep` for the upcoming frame.
 /// Returns total frames presented for this `Present()` call (`1` when FG off,
 /// `2..=4` when active).
+/// Whether `slReflexSleep` is called after each present
+/// (`VICTORY_REFLEX_SLEEP=1`; off by default until measured: the presenting
+/// thread is the one that limits the frame rate here).
+fn reflex_sleep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFLEX_SLEEP").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 {
     let (Some(rt), Some(tok)) = (RUNTIME.get(), tok) else {
         return 1;
@@ -3085,6 +3186,19 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
             && !token.is_null()
         {
             let _ = unsafe { mark(PCL_PRESENT_END, token) };
+        }
+    }
+    // Reflex: the sleep for the frame after this one, on the presenting
+    // thread, with the id its present will use (`VICTORY_REFLEX_SLEEP=1`).
+    if reflex_sleep_on()
+        && rt.reflex_ready.load(Ordering::Acquire)
+        && let Some(sleep) = fns.reflex_sleep
+    {
+        let mut token: *mut c_void = null_mut();
+        // SAFETY: a token for the next present's id, as `prepare_present` asks for.
+        if unsafe { (rt.api.sl_get_new_frame_token)(&mut token, &tok.next_frame_id) } == SL_OK && !token.is_null() {
+            // SAFETY: a live frame token.
+            let _ = unsafe { sleep(token) };
         }
     }
 
