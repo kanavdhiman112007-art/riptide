@@ -9068,7 +9068,12 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
-        let mut guard = self.guard(b, i)?;
+        // A scalar destination is always written. Only readfirstlane needs
+        // EXEC to choose the source lane.
+        let mut guard = match v.dst {
+            Some(Operand::Scalar { .. }) if name != "v_readfirstlane_b32" => None,
+            _ => self.guard(b, i)?,
+        };
         if let Some(d) = v.dpp {
             let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
