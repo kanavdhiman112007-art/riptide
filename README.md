@@ -117,10 +117,11 @@ with the performance panel (**F3**).
 
 ## Known problems
 
-- **Frame rate.** 17.8 fps in heavy scenes, 26.6 in light ones. The card waits
-  on the round trip between what it drew, the copy of the results back into game
-  memory, and the next submission, all on one GPU queue. Moving the copies to a
-  queue of their own is the next step ([performance](docs/performance.md)).
+- **Frame rate.** 17.8 fps in heavy scenes, 26.6 in light ones. The game waits
+  for its GPU results to be copied back into its memory before it goes on, and
+  the thread that prepares the GPU's work is busy for most of each frame. Which
+  of the two gates the frame is being measured
+  ([performance](docs/performance.md)).
 - **Frame generation.** With it on, sunlit skin shows a flat white patch, and it
   only runs while the game window has focus. It is off by default.
 - **Sky.** Square blocks show in parts of the sky.

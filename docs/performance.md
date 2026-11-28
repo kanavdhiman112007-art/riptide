@@ -40,16 +40,18 @@ A release profile (`VICTORY_PROFILE`, see below) of the same build:
   which prepares the GPU's work in order, is the busiest: 36 ms of work a frame
   in light scenes, 40 ms in middle ones and 47 ms in heavy ones.
 - About 31 ms of every frame is a fixed cost, whatever the scene.
-- The card is 62-73% busy. It waits on the round trip between what it has
-  drawn, the copy of those results back into game memory, and the next
-  submission. All of these go through one graphics queue, so a copy back waits
-  behind work that was already sent.
+- The card is 62-73% busy. The game waits for its GPU results to land: the
+  card runs the work, a copy queue fetches what it wrote (`VICTORY_RELAY=2`
+  with `VICTORY_RELAY_COPY=1`, both on by default), and the CPU merges it back
+  into game memory. Only then do the game's waits on that work end.
 
 Taking work off the submission thread no longer raises the frame rate on its
 own: `VICTORY_WIDE_THREADS=7` cut its work from 38.6 to 35.7 ms a frame with no
-change in fps. The next real gain needs the copies back on a queue of their own
-(or several queues ordered with fences). That is a larger change and has not
-been started.
+change in fps. So something else gates the frame, most likely that round trip.
+The next step is measuring where a frame's time goes between the submission
+thread, the card and the round trip, and then changing what gates it. Not
+tried on this PC yet: uploading changed memory on a copy queue of its own
+(`VICTORY_UP_QUEUE=1`).
 
 ## What was changed for speed
 
