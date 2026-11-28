@@ -359,6 +359,24 @@ fn a_scalar_carry_chain_reaches_the_select() {
     }
 }
 
+#[test]
+fn v_cndmask_accepts_uniform_and_constant_masks() {
+    // Uniform select (`s_cselect_b32`) and inline constant masks in `v_cndmask_b32`
+    // (resolved in `Structured::other` or directly as constants).
+    let words = [
+        0xBF06_8000u32, // s_cmp_eq_u32 s0, 0
+        0x8500_80C1,    // s_cselect_b32 s0, -1, 0
+        0xD501_0001,
+        0x0001_0080,    // v_cndmask_b32 v1, 0, 1, s0
+        0xD501_0002,
+        0x0201_02C1,    // v_cndmask_b32 v2, 1, v1, -1
+        0xD834_0000,
+        0x0000_0200,    // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    lowers(&words, 0x8001).unwrap();
+}
+
 fn perm_features(selector: u32) -> u64 {
     // Synthetic compute shader:
     // v0 is the thread ID and can supply a dynamic selector.

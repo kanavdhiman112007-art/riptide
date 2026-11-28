@@ -9935,8 +9935,30 @@ impl<'a> Lower<'a> {
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let tracked = mask.and_then(|lo| {
+                    let hi = match v.src.get(2) {
+                        Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
+                            Some(inst.read(Reg::S(code + 1))?)
+                        }
+                        _ => None,
+                    };
+                    self.x.st.select_mask(lo, hi)
+                });
+                let inline = match v.src.get(2) {
+                    Some(&Operand::Const(code)) => crate::resource::inline(code),
+                    _ => None,
+                };
+                let cond = match tracked {
                     Some(m) => self.boolean(m, c)?,
+                    None if inline == Some(0) => self.s.m.bool(false),
+                    None if inline == Some(u32::MAX) => self.s.m.bool(true),
+                    None if inline.is_some() && self.mask_data == MaskData::Console && !self.local => {
+                        let value = inline.unwrap();
+                        let low = self.s.m.i32(value);
+                        let high = self.x.native.wave64.then(|| self.s.m.i32(((value as i32) >> 31) as u32));
+                        self.cross_lane(false)?;
+                        self.lane_bit(c, low, high)
+                    }
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are

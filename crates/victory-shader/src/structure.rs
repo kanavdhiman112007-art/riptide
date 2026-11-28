@@ -424,6 +424,7 @@ pub struct Structured {
     pub masks: HashMap<Value, Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
+    other_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -448,6 +449,11 @@ pub struct Structured {
 }
 
 impl Structured {
+    pub(crate) fn select_mask(&self, lo: Value, hi: Option<Value>) -> Option<Bool> {
+        self.mask_bits(lo, hi)
+            .or_else(|| self.other_masks.get(&(lo, hi.unwrap_or(lo))).copied())
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),
@@ -917,6 +923,7 @@ impl<'a> Lanes<'a> {
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+            other_masks: self.other,
             active: self.active,
             wide: self.wide,
             wave_any: self.wave_any,
