@@ -128,6 +128,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_LDS_LOOSE",
             "VICTORY_SCC_LOCAL_ANY",
             "VICTORY_WATER_TILE_SLOTS",
+            "VICTORY_LDS_FIRST_INIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

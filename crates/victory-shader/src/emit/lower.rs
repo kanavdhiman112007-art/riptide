@@ -6303,6 +6303,38 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
+            // A group's LDS set-up by its first thread (`if (threadIndex == 0) shared = init;`),
+            // written by that thread whether its lane still runs or not: the water's tiled
+            // transmission volumetrics set each tile's least and greatest depth that way after
+            // the lanes with nothing to shade left, and a tile whose first pixel had nothing to
+            // shade worked from stale LDS (blocks where the water meets an object). Port of
+            // Steenax6/VIctory-NVID ea2ba27c + 2f16bc85 (`lds_setup`); this tree has no paired form.
+            let x = self.x;
+            if let Some(words) = super::lds_setup::find(x.p, x.st, x.native, (b, i), addr.as_ref(), data, &elements) {
+                #[cfg(test)]
+                super::lds_setup::TEST_SETUPS.set(super::lds_setup::TEST_SETUPS.get() + 1);
+                let t = if self.console_lanes {
+                    self.s.flags |= flags::WAVE_OPS;
+                    self.console_thread()
+                } else if let Some(base) = self.wave_base() {
+                    // relabelled waves: the console thread is the base plus the lane's rank
+                    let rank = self.wave_rank.expect("made with the base");
+                    self.s.m.bin(self.s.entry, Bin::Add, base, rank)
+                } else {
+                    let (e, i32t) = (self.s.entry, self.s.t.i32);
+                    self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+                };
+                let zero = self.s.m.i32(0);
+                let first = self.s.m.cmp(self.cur, pred::EQ, t, zero);
+                let at = self.begin_guarded(Some(first));
+                for (index, value) in words {
+                    let (index, value, lds) = (self.s.m.i32(index), self.s.m.i32(value), self.s.lds());
+                    let p = self.s.m.element(self.cur, lds, index);
+                    self.s.m.store(self.cur, p, value);
+                }
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut stores = Vec::new();
             for (e, (off, w)) in elements.into_iter().enumerate() {
                 let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
