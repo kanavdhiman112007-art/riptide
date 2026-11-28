@@ -8,10 +8,13 @@ VIctory is. The trees this one is built from are listed in the
 (their commits name them).
 
 Everyone with a commit in this history, by number of commits (merge commits
-left out; `git shortlog -sn --no-merges` gives it for any revision):
+left out; `git shortlog -sn --no-merges` gives it for any revision). Commits
+recorded under the name of a coding tool rather than a person (Claude, Codex:
+80 in all) are left out of the list.
 
-- avatarmanz (245, recorded as `local`)
-- Taynan Piza (27)
+- avatarmanz (256, recorded as `local`)
+- Taynan Piza (47)
+- kanavdhiman112007-art (35)
 - fxceless (17)
 - Duff (16)
 - Marvis (16)
@@ -23,6 +26,7 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - Manuel Pérez (7)
 - TG0000 (7)
 - marquezini (7)
+- Luiz Neves (6)
 - codec_d (6)
 - quaternion (6)
 - 9hvn9yt2vk-netizen (5)
@@ -32,8 +36,8 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - tedin7 (5)
 - EatCodeSleep2 (4)
 - LF2000 Builder (4)
-- Luiz Neves (4)
 - Noname0202 (4)
+- alex (4)
 - fever308 (4)
 - ifBars (4)
 - r4. (4)
@@ -54,12 +58,12 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - Jeremy Goldberg (2)
 - KoLolX3 (2)
 - Louis Faust (2)
+- Luiz Otavio Mello de Campos (2)
 - Pedro Fortunato (2)
 - Saitken91 (2)
 - UwUCammie (2)
 - Vanthys (2)
 - Yaekai (2)
-- alex (2)
 - beloooo (2)
 - hophaver (2)
 - kripotker (2)
@@ -93,10 +97,10 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - Giuseppe Rainone (1)
 - HailLucifer666 (1)
 - Jake (1)
+- KainanP (1)
 - LUIS LARIOS (1)
 - LaunchDoesntCode (1)
 - Luiz Gustavo Benicio Neves (1)
-- Luiz Otavio Mello de Campos (1)
 - Lux-Designs (1)
 - Lyrnc (1)
 - Maledetto (1)
@@ -105,6 +109,7 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - Nostyxx (1)
 - NuraadGit (1)
 - Omeya Sawant (1)
+- Pablo González (1)
 - PastiiJay (1)
 - RVZO6 (1)
 - Senchsus (1)
@@ -136,6 +141,7 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - moe-miau (1)
 - nino-exe (1)
 - oddiums (1)
+- pawcijo (1)
 - pes7 (1)
 - pgm1207 (1)
 - rayane-creato1r (1)
@@ -144,3 +150,4 @@ left out; `git shortlog -sn --no-merges` gives it for any revision):
 - shh (1)
 - slatefield (1)
 - warmooff-ops (1)
+- zzzz (1)

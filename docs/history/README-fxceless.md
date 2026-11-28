@@ -1,6 +1,6 @@
 > This is the README of fxceless/victory-fork as this fork had it, kept for its
 > description of upstream, the commands and the debugging switches. What it says of
-> speed and state is of that fork and another PC; this fork: [README](../README.md).
+> speed and state is of that fork and another PC; this fork: [README](../../README.md).
 
 # VIctory fork (work in progress)
 
@@ -186,7 +186,7 @@ the user supplies.
 The title's x86-64 code runs unchanged inside our process; VIctory supplies
 the platform underneath it and converts the title's data, ahead of time where
 it can (shaders and pipelines too, see Getting started) and on first use
-otherwise. See [docs/architecture.md](architecture.md).
+otherwise. See [docs/architecture.md](../architecture.md).
 
 ## Status (2026-11-24)
 
@@ -366,5 +366,5 @@ title's data folder.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](../LICENSE).
+GPL-3.0-or-later. See [LICENSE](../../LICENSE).
 

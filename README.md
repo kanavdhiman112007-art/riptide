@@ -3,241 +3,168 @@
 Riptide runs an Xbox Series title natively on Windows, from files you supply,
 through [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer:
 it loads the console executable, answers its system calls and translates its
-GPU work to Direct3D 12. This tree is tuned and fixed on one PC, an RTX 4090
-with a Ryzen 9 9950X3D and 48 GB of RAM, toward one goal: the open world at
-30 frames a second, with the picture right, fully playable.
+GPU work to Direct3D 12. It comes with a launcher that sets everything up for
+your PC. This tree is tuned on a mid-range PC (an RTX 5070 with 12 GB, a Ryzen 7
+5700X and 32 GB of RAM) toward one goal: the open world at 30 frames a second,
+with the picture right.
 
 **No game files, code or assets are in this repository.** You need your own
 copy of the game. Riptide is not affiliated with or endorsed by the game's
 developer or publisher.
 
-> [!TIP]
-> **[View the gameplay screenshots](https://github.com/TaynanGT/Vice-Tay-Screenshots#readme)**
->
-> Ten captures from an earlier Series S playtest, on build `672cf831`.
-
-## At a glance
+## Status
 
 - **It plays.** On the Series S profile the prologue runs from the prison
-  through the boat section to an island, driven by hand, with failed attempts
-  picked up again from checkpoints ([Gameplay](#gameplay)).
-- **It is not fast enough yet.** 21.1 fps at the median over the latest
-  30-minute session, short of the 30 fps goal ([Tests](#tests)).
-- **Every change is tested twice:** by CI, and by playing it on this PC with
-  the frame rate, memory and card measured from the game's own frame lines.
+  through the boat section, played by hand.
+- **It is not fast enough yet.** 20.5-21.4 fps at the median over the test
+  route and 24.0-24.6 fps in the boat section, short of the 30 fps goal.
+  Details and what limits it: [performance](docs/performance.md).
+- **It needs memory.** About 23 GB of RAM and 7.6 GB of video memory.
+- **Frame generation is off by default.** It lights faces wrong for now (see
+  [known problems](#known-problems)).
 
-## Gameplay
+## Requirements
 
-What a session plays, on the Series S profile, as in the latest 30-minute
-session (minutes in the world):
+To play:
 
-1. **Loading.** The start screen after 72 s, the world after 120 s.
-2. **The prison and the ride out** (0-4 min). Cutscenes carry the story from
-   the prison to a boat on open water.
-3. **The boat, by hand** (4-25 min). Following a plane to the package it drops,
-   with Focus to find it, then the route the map draws: under a road bridge and
-   an iron bridge, along a mangrove channel, past a broken pier and across a bay
-   to an island with a crashed plane.
-4. **Failing and trying again.** Running aground ends the mission ("the boat is
-   no longer usable"). The game offers to repeat the checkpoint, skip it or
-   restart the mission; repeating and skipping both work, and the run goes on.
-5. **On foot** (25-30 min). Off the boat on the island's beach, with the
-   inventory tutorial; the pause menu opens and closes.
+- Windows 10 or 11, 64-bit.
+- A CPU with AVX2. Tested on 8 cores and 16 threads.
+- A Direct3D 12 GPU with shader model 6.6 and mesh shaders. Tested on an NVIDIA
+  GeForce RTX 5070 (12 GB).
+- 32 GB of RAM and a page file of at least 32 GB.
+- Your own dump of the title.
+- For DLSS: an NVIDIA RTX card and the DLLs of the
+  [NVIDIA Streamline SDK](https://github.com/NVIDIAGameWorks/Streamline)
+  (`sl.interposer.dll` and the DLSS plug-ins). DLSS 4.5 Dynamic frame
+  generation needs Streamline 2.14 or later and an RTX 50 series card.
 
-The HUD, minimap, route, mission prompts and subtitles work throughout. Since
-[#57](https://github.com/TaynanGT/Vice-Tay/pull/57) a performance panel sits in the top-left corner of every session: FPS and
-frame times with a graph, resolution, draws, GPU and CPU with their load, VRAM
-and RAM. **F3** hides it, `-NoPanel` starts without it. Every session is
-recorded to video on the card's encoder.
+To build:
 
-### Series S gameplay clip
+- [Rust](https://rustup.rs) for **MSVC** (`x86_64-pc-windows-msvc`). The version
+  is pinned in `rust-toolchain.toml` and installed on the first build.
+- The Visual Studio Build Tools with **Desktop development with C++** (the MSVC
+  compiler and a Windows SDK).
 
-The boat section on the RTX 4090 test PC, with the performance panel visible.
+## Build
 
-https://github.com/user-attachments/assets/bd07891c-c53f-4f46-9b7e-80463c379b84
-
-## Tests
-
-Every change goes through the same two steps before it is merged:
-
-1. **CI.** Clippy with and without the diagnostics feature, every test in both
-   configurations, and the repository policy check (`cargo xtask`), locally and
-   on GitHub.
-2. **A session in the game.** The Series S profile in full screen, played by
-   hand or by a scripted route (walk, run, turn the camera, a capture every
-   minute). Nothing compiles meanwhile. A change that could cost frames is run
-   against a control of the same base, the same route and the same length.
-
-### Latest sessions
-
-Newest first. fps from the game's once-a-second frame lines in the world (over
-1,000 draws a frame); memory is the game's private bytes, sampled every 20 s.
-
-| Session | Build | Played | In the world | fps: median (p10-p90; 1% low) | Game memory, median / max | What it showed |
-|---|---|---|---|---|---|---|
-| Performance panel | `5963f415` ([#57](https://github.com/TaynanGT/Vice-Tay/pull/57)) | scripted route | 5 min | 20.8 (16.8-23.9; 1.4) | 26.2 / 27.1 GB | The panel on screen at no cost in frame rate; GPU load read from Windows (87% in the boat scene) |
-| The boat section | `bc090416` | by hand | 30 min | 21.1 (19.1-23.2; 17.0) | 23.5 / 24.1 GB | The prologue through the boat section; frame rate eased from 21.7 to 20.6 fps and memory grew by about 1 GB from the first ten minutes to the last |
-
-Each session's timeline, the frame broken into its parts and the card's
-readings: [docs/tests.md](docs/tests.md) and
-[docs/measurements.md](docs/measurements.md). What earlier sessions found and
-fixed: [docs/findings-rtx4090.md](docs/findings-rtx4090.md).
-
-### Under test, not merged yet
-
-| Change | From | Status |
-|---|---|---|
-| Title textures uploaded at the start of each submission (frame order, flickering) | [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) `5d6bd841` | CI green; Series S session against a control |
-| Wave64 groups over 64 threads keep exact barriers through divergence (translator version 3) | the C01 translator batch | Reviewed; Series S session against a control |
-| PC FSR 4.1.2 to 3840×2160 (`-Fsr4K`, Series X profile) | Belobug, from [DexNom/VIctory](https://github.com/DexNom/VIctory) `ab34a8b2` | Ported; needs AMD's signed upscaler DLL |
-| DLSS 4.5 Super Resolution (`-Dlss4K`) on the same bridge | this tree | Being written |
-
-### Test reliability
-
-Four `victory-gpu` tests failed CI now and then. Three shared global state with
-tests running beside them (the one asking of `watch::ask_once`, the heap-sync
-thread) and were fixed in [#55](https://github.com/TaynanGT/Vice-Tay/pull/55);
-the fourth assumed where a heap would land and was fixed with the panel. Over
-the whole `victory-gpu` suite run 15 times per commit: 3 failures before, none
-in 30 runs after.
-
-## Test PC
-
-| Component | Configuration |
-| --- | --- |
-| CPU | AMD Ryzen 9 9950X3D, 16 cores and 32 threads |
-| Motherboard | MSI MAG X870 TOMAHAWK WIFI (MS-7E51), revision 1.0 |
-| BIOS | MSI 1.A93 |
-| GPU | NVIDIA GeForce RTX 4090, 24 GB GDDR6X |
-| NVIDIA driver | 621.40 |
-| Integrated graphics | AMD Radeon Graphics |
-| RAM | 48 GiB DDR5 (2 × 24 GiB), configured at 8,000 MT/s; 43.4 GiB visible to Windows |
-| Page file | 128 GiB |
-| System SSD | Samsung 990 PRO 4 TB NVMe |
-| Additional SSDs | Samsung 990 PRO 2 TB NVMe and Samsung 970 PRO 1 TB NVMe |
-| Monitor | Samsung Odyssey OLED G8 (G81SF), 3840 × 2160, 240 Hz |
-| OS | Windows 11 Pro 26H2 x64, build 26300.10075 |
-
-## Known problems
-
-- **Frame rate.** Below 30 fps in the world. Of a 47 ms frame, about 34 ms go to
-  preparing the GPU's work on the CPU and 13 ms to copying data back.
-- **Memory.** The game holds 23-27 GB on the Series S profile. On a PC with less
-  free RAM than that, Windows pages part of it out and frames stall.
-- **Picture.** Skin, hair and some walls show flat bands of colour; some objects
-  (tanks, tarps, plants, a skylight) glow in flat purple, pink or blue; some faces
-  show scrambled colour patches and some eyes are lit white; clouds and reflections
-  break into square blocks; a few shapes render as flat black.
-  For banding that varies between launches, pass `-More @{VICTORY_RTV_FORMAT_LOG='1'}`
-  to `scripts\play.ps1` on a diagnostics build. Compare the `RTV format check`
-  totals and `RTV format mismatch` examples at the same checkpoint in a clean and a banded run.
-- **Ray tracing.** The ray-traced structures are not built by default, so a few
-  hundred dispatches a frame are skipped and some light is missing; `-RayTracing`
-  builds them.
-- **Loading.** The first run of a new build translates every shader while it plays;
-  translate them ahead (below).
-- **Measuring.** On the Series S profile the log's GPU-time counter reads near
-  zero, so the tables leave it out; the panel's GPU load comes from Windows instead.
-
-## Getting started
-
-You need Windows 10 or 11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned in the repository),
-the MSVC build tools with a Windows SDK, and your own dump of the title.
-
-```powershell
-git clone https://github.com/TaynanGT/Vice-Tay
-cd Vice-Tay
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
-cargo build --locked --profile diag -p victory --features diagnostics
-```
-
-### Riptide launcher
+From a clone of this repository:
 
 ```powershell
 cargo build --release --locked -p victory -p victory-launcher -p victory-autoconfig
-.\target\release\riptide-launcher.exe
 ```
 
-Select your game executable under **Game files**, then choose **Play**. The
-launcher looks for `victory.exe` alongside its settings by default. Select an
-existing shader cache to reuse your translated shaders and pipelines. For DLSS,
-select the folder containing your Streamline DLLs. Settings save as you change
-them. While the game starts, **Home** shows its progress: shaders compiled,
-loading, menus, then the frame rate in game. `--play` starts the game as soon as
-the launcher opens, and `--page graphics` (or `performance`, `files`,
-`advanced`) opens on another page.
+This writes `victory.exe`, `riptide-launcher.exe` and `riptide-autoconfig.exe`
+to `target\release`. If the build fails with `dlltool.exe: program not found`,
+Rust is set up for the GNU toolchain: [troubleshooting](docs/troubleshooting.md#building)
+shows how to switch to MSVC.
 
-Frame generation is off by default. With it on, faces can render too bright
-(a flat white patch where sunlight falls on skin); turn it on under
-**Graphics** > **Frame generation** only if you accept that for now. For NVIDIA
-DLSS 4.5 Dynamic Multi Frame Generation, select **DLSS 4.5 Dynamic**, then the
-maximum multiplier and a target frame rate (0 targets the display's refresh
-rate). It needs supported NVIDIA hardware, drivers and Streamline 2.14 or later.
+## Play
 
-**Configure for this PC** on **Home** sets threads, video memory and DLSS from
-your CPU, GPU, memory and display. The standalone tool updates the same
-`launcher-settings.toml` beside the two programs.
+1. Start `target\release\riptide-launcher.exe` (or `Play-VIctory.cmd` in the
+   repository root).
+2. On **Home**, choose **Configure for this PC**. It sets threads, video memory
+   and DLSS from your CPU, GPU, memory and display.
+3. Under **Game files**, choose your copy's executable. For DLSS, choose the
+   folder with the Streamline DLLs (by default, a `streamline` folder beside
+   `victory.exe`). To reuse shaders you already translated, choose their cache.
+4. Choose **Play**.
 
-```powershell
-.\target\release\riptide-autoconfig.exe --preview
-.\target\release\riptide-autoconfig.exe
-```
+The first start translates every shader and compiles every pipeline before the
+game opens. That takes a few minutes, once per translator version and driver.
+**Home** shows the progress, then loading, menus, and the frame rate in game.
+If the game stops with an error, **Home** shows it, and the whole log is in
+`logs\last-run.log` beside the launcher.
 
-Both programs accept `--settings FILE` for a different settings file. The
-standalone tool preserves file locations and advanced overrides. Run it with
-`--help` to see the options for supplying paths.
+Settings save as you change them, to `launcher-settings.toml` beside the
+launcher. The pages:
 
-### Command-line workflow
-
-From the repository root, translate the shaders and warm the pipelines (each can
-be stopped and resumed). With `game_dir` set in `victory.toml`, the shader
-command scans that directory. To scan one archive, pass its quoted path, for
-example `.\target\diag\victory.exe shaders "D:\My Game Dump\shaders.rpf"`.
-
-```powershell
-.\target\diag\victory.exe shaders       # scans game_dir in victory.toml
-.\target\diag\victory.exe warm --used   # pipelines earlier runs drew with
-```
-
-Then play on the Series S profile, the one every session above uses:
-
-```powershell
-scripts\play.ps1 -Exe <path of your copy's executable> -Console series-s
-```
-
-`Play-VIctory.cmd` forwards command-line options to the PowerShell script.
-With no arguments it opens the Windows launcher when built, or prompts for
-the executable's path using PowerShell.
-
-| Option | What it does |
+| Page | What it sets |
 |---|---|
-| (none) | Full screen, Series X profile, settings picked for your graphics card, performance panel on |
-| **F11** or **Alt+Enter** | Switch between full screen and a window while it runs |
-| **F3** | Hide or show the performance panel |
-| `-NoPanel` | Start without the performance panel |
-| `-Windowed` | Start in a window |
-| `-Console series-s` | Run as a Series S: a smaller picture, lighter on the card, faster; the profile every session uses |
-| `-Machine 4090` / `7900xtx` | Force the settings for NVIDIA (measured on the RTX 4090) or AMD |
-| `-Safe` | Leave out the changes still on trial; try it first when something goes wrong |
-| `-RayTracing` | Build the ray-traced structures, so the title's ray-traced indirect light runs |
-| `-Build release` | Run `target\release\victory.exe` (`cargo build --release --locked -p victory`); it has no panel |
+| **Graphics** | Console profile, borderless full screen, the performance overlay, DLSS Super Resolution, frame generation, ray-traced indirect lighting, ambient light |
+| **Performance** | Frame rate cap (the game's 30 or its 40 fps mode), run-ahead, compiling shaders before the start, CPU threads and priority, pipeline workers, video memory budgets |
+| **Game files** | The game, `victory.exe`, Streamline, the shader cache, saved games, the run log |
+| **Advanced** | The water fixes, Reflex sleep, the DLSS model preset, the wave64 shader list, the game's console window, and any `VICTORY_*` override |
 
-Every `VICTORY_...` switch is described in a comment where the code reads it.
-More commands and debugging switches:
-[docs/README-fxceless.md](docs/README-fxceless.md) and [docs/findings.md](docs/findings.md);
-recording one frame and running it again: [docs/replay.md](docs/replay.md).
+While the game runs, **F11** or **Alt+Enter** switches between full screen and a
+window.
+
+### Options
+
+| Command | What it does |
+|---|---|
+| `riptide-launcher.exe --play` | Start the game as soon as the launcher opens |
+| `riptide-launcher.exe --page graphics` | Open on another page (`performance`, `files`, `advanced`) |
+| `riptide-autoconfig.exe --preview` | Show what auto-configuration would set, without saving |
+| `riptide-autoconfig.exe` | Write the settings for this PC (keeps file locations and overrides) |
+| `--settings FILE` | Use another settings file (both programs) |
+
+### Without the launcher
+
+`victory.exe` can be run directly. Copy `victory.example.toml` to
+`victory.toml` and set your paths in it (outside the repository), then:
+
+```powershell
+.\target\release\victory.exe shaders                 # translate every shader once
+.\target\release\victory.exe warm --used             # compile the pipelines earlier runs used
+.\target\release\victory.exe run <game executable> --console series-s --execute
+```
+
+`victory.exe --help` lists every command. The launcher's defaults are only a set
+of `VICTORY_*` variables; each is described in a comment where the code reads
+it. `scripts\play.ps1` is the older script from Vice-Tay, for diagnostics
+builds (`cargo build --locked --profile diag -p victory --features diagnostics`)
+with the performance panel (**F3**).
+
+## Known problems
+
+- **Frame rate.** 17.8 fps in heavy scenes, 26.6 in light ones. The card waits
+  on the round trip between what it drew, the copy of the results back into game
+  memory, and the next submission, all on one GPU queue. Moving the copies to a
+  queue of their own is the next step ([performance](docs/performance.md)).
+- **Frame generation.** With it on, sunlit skin shows a flat white patch, and it
+  only runs while the game window has focus. It is off by default.
+- **Sky.** Square blocks show in parts of the sky.
+- **Missing effects.** A draw whose pipeline is not compiled yet is skipped (the
+  log's `dropped ... without a host pipeline`), so an effect can be missing until
+  its pipeline is ready. Compiling before the start keeps this rare.
+- **Ray tracing.** Ray-traced indirect lighting is off by default. On, it takes
+  the test PC from about 21 to 12-14 fps.
+- **Memory.** About 23 GB of RAM. With less free memory, Windows pages part of
+  it out and frames stall. Cards with 8 GB of video memory are not tested.
+- **Picture.** The Series S profile renders for a 1080p screen and DLSS scales
+  it up, so it is softer than native resolution on a larger display.
+
+More: [troubleshooting](docs/troubleshooting.md).
+
+## Documentation
+
+| Page | What it covers |
+|---|---|
+| [docs/performance.md](docs/performance.md) | Measured frame rates, what limits them, what was tried |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Build errors, start-up, picture and frame-rate problems |
+| [docs/riptide-changes.md](docs/riptide-changes.md) | What Riptide adds to Vice-Tay, commit by commit |
+| [docs/architecture.md](docs/architecture.md) | How the layer works |
+| [docs/replay.md](docs/replay.md) | Recording one frame and running it again |
+| [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be committed |
+| [docs/credits.md](docs/credits.md) | Everyone with a commit in this history |
+| [docs/history/](docs/history/README.md) | Records inherited from earlier trees (other PCs, other builds) |
 
 ## How this tree is built
 
 Riptide builds on [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) and carries
-its history. Vice-Tay started from codec-d/cool_fox (now
-taken down), which is [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)
-with work for NVIDIA cards on top. New work from avatarmanz is merged as it lands,
-and changes from other forks and our own fixes come in through pull requests,
-each tested as described under [Tests](#tests) before it is merged. What each
-change does: [docs/this-fork.md](docs/this-fork.md). How the layer works:
-[docs/architecture.md](docs/architecture.md).
+its history. Vice-Tay started from codec-d/cool_fox (now taken down), which is
+[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)
+with work for NVIDIA cards on top, itself built on
+[fxceless/victory-fork](https://github.com/fxceless/victory-fork) and
+[VIctory](https://github.com/Marvisak/VIctory). On top of Vice-Tay, Riptide adds
+the launcher and auto-configuration, NVIDIA DLSS and Reflex through Streamline,
+speed work on the submission thread, upstream translator fixes and the water
+fixes: [docs/riptide-changes.md](docs/riptide-changes.md).
+
+The checks are `cargo test`, Clippy and the repository policy check
+(`cargo xtask`; `cargo xtask install-hooks` runs it before every commit). Changes
+that touch the game are also played on the test PC, with the frame rate read
+from the game's own frame lines.
 
 ## Credits
 
@@ -247,9 +174,11 @@ commit here is listed in [docs/credits.md](docs/credits.md).
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
+  the shader recompiler, and the translator fixes ported here.
+- **[Vice-Tay](https://github.com/TaynanGT/Vice-Tay)** by Taynan Piza: the tree
+  Riptide starts from, with its fixes, tests and play script.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the
-  people whose pull requests it carries.
+  people whose pull requests it carries, including the per-lane water tiles.
 - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
   list calls recorded on the title's threads and translated by workers,
   submissions prepared on threads of their own, cheaper write guards, textures on
@@ -257,6 +186,8 @@ commit here is listed in [docs/credits.md](docs/credits.md).
 - **codec-d/cool_fox** (taken down by its author): two-plane composition, fallback
   heaps, table plans, the residency guard, fence wakes on `WaitOnAddress`, wave32
   lowering for NVIDIA, movie-plane uploads and XMA audio fixes.
+- **[Steenax6/VIctory-NVID](https://github.com/Steenax6/VIctory-NVID)**: the water
+  edge fix.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
   cube gradients, sparse textures.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
@@ -267,7 +198,7 @@ commit here is listed in [docs/credits.md](docs/credits.md).
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- Pull requests to this repository by **meshahid973** (relocation checks),
+- Pull requests to Vice-Tay by **meshahid973** (relocation checks),
   **nullexxx** (file logging; an empty pipeline library on vkd3d-proton),
   **cxy0072019-sketch** (saved pipeline scheduling left out on request) and
   **welisonzika14-jpg** (placed-filler bookkeeping kept out of default builds).
