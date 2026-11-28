@@ -2191,10 +2191,10 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
-const SPARE_MOST: u64 = 256 << 20;
+const SPARE_MOST: u64 = 512 << 20;
 /// Working-set floor kept under soft host-memory pressure so thin recording
 /// workers never thrash `CreateCommittedResource` + `MakeResident`.
-const SPARE_PRESSURED: u64 = 128 << 20;
+const SPARE_PRESSURED: u64 = 384 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
@@ -2855,7 +2855,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(crate::texback::PooledBack, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4656,7 +4656,8 @@ fn read_backs(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (back, at, [row, rows, pitch]) in &list.deferred().backs {
+        let buffer = &back.buffer;
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -7883,7 +7884,13 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+        self.defer_pooled_read_back(crate::texback::PooledBack::own(buffer), dst, [row, rows, pitch]);
+    }
+
+    /// [`HostList::defer_read_back`] of a pooled buffer, given back to the
+    /// spare ones when the list lets it go.
+    pub(crate) fn defer_pooled_read_back(&self, back: crate::texback::PooledBack, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+        self.deferred().backs.push((back, dst as usize, [row, rows, pitch]));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

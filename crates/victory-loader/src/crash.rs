@@ -678,6 +678,39 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
+            // A function with a frame register is unwound from that register:
+            // sampled mid-prologue (or with a stale value) it can point
+            // anywhere, and the unwinder's reads through it faulted inside
+            // ntdll (profiler runs cdiag/cdiag2: reads at 0x10037 and -8).
+            // SAFETY: `entry` is the image's own RUNTIME_FUNCTION; its unwind
+            // data (UNWIND_INFO) lies in the same image, byte 3 holding the
+            // frame register (low four bits; 0: none).
+            let register = unsafe {
+                let unwind = (*entry).Anonymous.UnwindData as usize;
+                *((image as usize + unwind + 3) as *const u8) & 0x0f
+            };
+            if register != 0 {
+                let value = match register {
+                    1 => context.Rcx,
+                    2 => context.Rdx,
+                    3 => context.Rbx,
+                    4 => context.Rsp,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    8 => context.R8,
+                    9 => context.R9,
+                    10 => context.R10,
+                    11 => context.R11,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    _ => context.R15,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
+            }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {

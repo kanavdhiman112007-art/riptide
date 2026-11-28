@@ -193,17 +193,56 @@ pub(crate) struct Back {
 
 impl Drop for Back {
     fn drop(&mut self) {
-        if self.pooled == 0 {
-            return;
-        }
         // Deferred owns this through every submission and landing of the
         // recording. It drops at reset or release after the last GPU use.
-        let cap = spare_most();
-        let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.pooled <= cap.saturating_sub(all.1) {
-            all.0.entry(self.pooled).or_default().push(self.buffer.clone());
-            all.1 += self.pooled;
-        }
+        give_back(&self.buffer, self.pooled);
+    }
+}
+
+/// A pooled buffer (`pooled` bytes, its size class; 0: not pooled) goes back
+/// to the spare ones while they stay under [`spare_most`].
+fn give_back(buffer: &ID3D12Resource, pooled: u64) {
+    if pooled == 0 {
+        return;
+    }
+    let cap = spare_most();
+    let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if pooled <= cap.saturating_sub(all.1) {
+        all.0.entry(pooled).or_default().push(buffer.clone());
+        all.1 += pooled;
+    }
+}
+
+/// A read-back buffer for a title's texture to buffer copy
+/// (`crate::list::copy_texture_region`), from the same spare ones as
+/// [`Back`]'s and given back when the list that holds it lets it go (at its
+/// reset, after the copy ran and landed: `HostList::defer_read_back`).
+///
+/// Each such copy made a buffer of its own before: in profile cand-diag
+/// (boat scene) the list threads spent 5,562 samples creating read-back
+/// buffers, most of it in the kernel under the driver's device lock, which
+/// the submitting thread's `ExecuteCommandLists` then waited for.
+pub(crate) struct PooledBack {
+    pub(crate) buffer: ID3D12Resource,
+    pooled: u64,
+}
+
+impl PooledBack {
+    /// A buffer of `total` bytes or more: a spare one, or a new one.
+    pub(crate) fn take(host: &crate::host::Host, total: u64) -> Option<Self> {
+        let (buffer, pooled) = read_back_buffer(host, total)?;
+        Some(PooledBack { buffer, pooled })
+    }
+
+    /// A buffer made elsewhere, dropped as it is.
+    pub(crate) fn own(buffer: ID3D12Resource) -> Self {
+        PooledBack { buffer, pooled: 0 }
+    }
+}
+
+impl Drop for PooledBack {
+    fn drop(&mut self) {
+        give_back(&self.buffer, self.pooled);
     }
 }
 
