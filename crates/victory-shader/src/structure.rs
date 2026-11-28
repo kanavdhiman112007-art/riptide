@@ -443,6 +443,8 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Lanes discarded at the scalar write to the pixel live mask.
+    pub(crate) discards: HashMap<(usize, usize), Bool>,
 }
 
 impl Structured {
@@ -469,8 +471,35 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
-    let mut l = Lanes::new(program)?;
-    l.wide = wide.clone();
+    let mut lanes = Lanes::new(program)?;
+    lanes.wide = wide.clone();
+    finish_structure(lanes)
+}
+
+pub(crate) fn with_discard_helpers(program: &Program) -> Result<Option<Structured>, ShaderError> {
+    if !program.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(inst.fields, Fields::Exp { target: 9, done: true, .. })
+    }) {
+        return Ok(None);
+    }
+    let mut lanes = Lanes::new(program)?;
+    for block in &program.blocks {
+        if let Exit::Branch { taken, not_taken } = block.exit
+            && let Some(last) = block.insts.last()
+            && lanes.discards(last)
+            && lanes.kill_exit(if last.name() == "s_cbranch_scc0" { taken } else { not_taken })
+            && let Some(def) = last.read(Reg::Scc).and_then(|v| lanes.defs.get(&v))
+        {
+            lanes.kills.insert(*def);
+        }
+    }
+    if lanes.kills.is_empty() {
+        return Ok(None);
+    }
+    finish_structure(lanes).map(Some)
+}
+
+fn finish_structure(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -537,6 +566,7 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    kills: HashSet<(usize, usize)>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -617,6 +647,7 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            kills: HashSet::new(),
         })
     }
 
@@ -678,6 +709,22 @@ impl<'a> Lanes<'a> {
                     now = Some(e);
                 }
                 self.step(inst, now);
+                if self.kills.contains(&(b, i))
+                    && let Fields::Sop {
+                        dst: Some(Operand::Scalar { code, .. }),
+                        ..
+                    } = inst.fields
+                    && let (Some(old), Some(new)) = (
+                        self.key(|r| inst.read(r), code),
+                        self.key(|r| inst.write(r), code),
+                    )
+                {
+                    let m = self.mask(old).0;
+                    self.masks.insert(new, m);
+                    if let Some(scc) = inst.write(Reg::Scc) {
+                        self.scc_lane.insert(scc, m);
+                    }
+                }
                 if let Some(k) = self.key(|r| inst.write(r), EXEC) {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
@@ -685,8 +732,20 @@ impl<'a> Lanes<'a> {
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
-                self.when[b] = Some(self.branch(last));
-                self.wave_any[b] = self.wave_kind(last);
+                let discard = last
+                    .read(Reg::Scc)
+                    .and_then(|v| self.defs.get(&v))
+                    .is_some_and(|d| self.kills.contains(d));
+                if discard {
+                    self.when[b] = Some(if last.name() == "s_cbranch_scc0" {
+                        Bool::FALSE
+                    } else {
+                        Bool::TRUE
+                    });
+                } else {
+                    self.when[b] = Some(self.branch(last));
+                    self.wave_any[b] = self.wave_kind(last);
+                }
             }
         }
         execs
@@ -861,6 +920,9 @@ impl<'a> Lanes<'a> {
             active: self.active,
             wide: self.wide,
             wave_any: self.wave_any,
+            discards: self.kills.iter()
+                .filter_map(|&(b, i)| execs[b][i].map(|e| ((b, i), e)))
+                .collect(),
             scc_some: self
                 .scc_lane
                 .iter()
@@ -1332,6 +1394,53 @@ impl<'a> Lanes<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `inst` branches on the SCC of `s_andn2 X, X, exec`: whether
+    /// any lane is left in a pixel's live mask after a discard.
+    fn discards(&self, inst: &Inst) -> bool {
+        if !inst.name().starts_with("s_cbranch_scc") {
+            return false;
+        }
+        let Some(&(db, di)) = inst.read(Reg::Scc).and_then(|v| self.defs.get(&v)) else {
+            return false;
+        };
+        let def = &self.p.blocks[db].insts[di];
+        let Fields::Sop {
+            dst: Some(d), src, ..
+        } = &def.fields
+        else {
+            return false;
+        };
+        matches!(def.name(), "s_andn2_b32" | "s_andn2_b64")
+            && src.first() == Some(d)
+            && matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. }))
+    }
+
+    /// Whether a lane entering block `b` leaves the program doing nothing but
+    /// scalar work and a `done` export to `null` (a discard's exit).
+    fn kill_exit(&self, mut b: usize) -> bool {
+        for _ in 0..8 {
+            let block = &self.p.blocks[b];
+            let mut null_done = false;
+            for inst in &block.insts {
+                match inst.fields {
+                    Fields::Exp {
+                        target: 9,
+                        done: true,
+                        ..
+                    } => null_done = true,
+                    Fields::Sop { .. } | Fields::Sopp { .. } => {}
+                    _ => return false,
+                }
+            }
+            match block.exit {
+                Exit::End => return null_done,
+                Exit::Jump(next) if !null_done => b = next,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn branch(&mut self, inst: &Inst) -> Bool {

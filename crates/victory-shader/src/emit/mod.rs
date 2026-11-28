@@ -1011,17 +1011,28 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-    })?;
+    let parts = lower::Parts {
+        native, p, st, io, res, inputs, outputs, prims, mesh_stride,
+    };
+    let with_helpers = if pixel
+        && let Ok(Some(helpers)) = structure::with_discard_helpers(p)
+        && let Ok(resources) = resource::track(p, &native.layout, native.stage, Some(&helpers))
+    {
+        lower::lower(&lower::Parts {
+            st: &helpers,
+            res: &resources,
+            inputs: parts.inputs.clone(),
+            outputs: parts.outputs.clone(),
+            prims: parts.prims.clone(),
+            ..parts
+        }).ok()
+    } else {
+        None
+    };
+    let l = match with_helpers {
+        Some(l) => l,
+        None => lower::lower(&parts)?,
+    };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
