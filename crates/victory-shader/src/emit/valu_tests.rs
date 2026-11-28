@@ -1881,6 +1881,24 @@ fn lds_min_max_ref(old: u32, data: u32, max: bool) -> u32 {
 }
 
 #[test]
+fn lds_out_of_bounds_reads_zero_and_drops_writes() {
+    let [write, data] = ds(0x0D, 0, 3, 1);
+    let [outside_write, other] = ds(0x0D, 0, 3, 2);
+    let [read_both, addr] = ds(0x37, 0, 3, 0);
+    let shader = build_cs(&[
+        write, data,
+        outside_write | 512, other,
+        read_both | (128 << 8), addr,
+        vop2(0x1D, 0, vgpr(1), 0), // xor the two read2 results
+    ], 1, 512);
+    let inputs = [[0x0123_4567, 0xFEDC_BA98, 0, 0]];
+    // WARP rejects WaveSize(32) for this one-thread LDS fixture.
+    run_cases_on(&shader, &inputs, &[("hardware", false)], |backend, _, inp, got| {
+        assert_eq!(got, inp[0], "{backend}: out-of-bounds LDS access");
+    });
+}
+
+#[test]
 fn ds_min_max_f32_order_floats_and_return_the_old_value() {
     let values = [
         0.0f32,
