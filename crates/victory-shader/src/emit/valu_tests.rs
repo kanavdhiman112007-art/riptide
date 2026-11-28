@@ -698,6 +698,27 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
 /// so of three zeros the median is the sign two of them share. DXIL's plain
 /// FMin/FMax chain gives either zero.
 #[test]
+fn cube_faces_flush_denormal_coordinates() {
+    let xyz = [
+        [1, 0x8000_0001, 0, 0],
+        [0x8000_0001, 1, 0, 0],
+        [0x8000_0001, 1, 0x3f80_0000, 0],
+    ];
+    // With x and y flushed, z wins the axis tie in all three cases.
+    for (op, expected) in [
+        (0x144, [4.0f32.to_bits(); 3]),
+        (0x145, [0, 0x8000_0000, 0x8000_0000]),
+        (0x146, [0, 0x8000_0000, 0x8000_0000]),
+        (0x147, [0, 0, 2.0f32.to_bits()]),
+    ] {
+        let shader = build_valu_cs(&vop3(op, 0, vgpr(1), vgpr(2), vgpr(3)));
+        run_cases(&shader, &xyz, |backend, i, _, got| {
+            assert_eq!(got, expected[i], "{backend}: cube opcode {op:#x}, case {i}");
+        });
+    }
+}
+
+#[test]
 fn med3_orders_negative_zero_below_positive_zero() {
     let (pz, nz) = (0_u32, 0x8000_0000_u32);
     let f = f32::to_bits;
