@@ -447,15 +447,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(fresh) = fresh_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // A new host list, open and empty: the title's next call on its list
+        // is a reset, which finds it so and leaves it as it is
+        // (`HostList::reset`); closing it here cost the submitting thread
+        // 3.5 % (profile spd-diag). A list submitted again without a reset
+        // has its open host list closed when it is taken (below).
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        if host.list.is_open() {
+            host.close();
+        }
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -519,9 +524,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let Some(fresh) = fresh_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
+        // A new host list, open and empty: the title's next call on its list
+        // is a reset, which finds it so and leaves it as it is
+        // (`HostList::reset`); closing it here cost the submitting thread
+        // 3.5 % (profile spd-diag). A list submitted again without a reset
+        // has its open host list closed when it is taken (below).
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -529,6 +536,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
+            if host.list.is_open() {
+                host.close();
+            }
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =

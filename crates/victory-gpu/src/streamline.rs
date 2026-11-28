@@ -3318,16 +3318,10 @@ pub(crate) fn after_present(tok: Option<PresentToken>, present_ok: bool) -> u32 
     rt.fg_real_accum.fetch_add(1, Ordering::Relaxed);
     rt.last_mult.store(presented, Ordering::Relaxed);
 
-    if let Some(sleep) = fns.reflex_sleep {
-        let mut next_tok: *mut c_void = null_mut();
-        // SAFETY: valid token out ptr for the upcoming frame (`tok.next_frame_id`).
-        if unsafe { (rt.api.sl_get_new_frame_token)(&mut next_tok, &tok.next_frame_id) } == SL_OK
-            && !next_tok.is_null()
-        {
-            // SAFETY: Reflex sleep on the upcoming frame's token per Reflex Programming Guide.
-            let _ = unsafe { sleep(next_tok) };
-        }
-    }
+    // (The Reflex sleep is the one above, with `VICTORY_REFLEX_SLEEP=1`. A
+    // second one here ran after every present whatever the switch said, on
+    // the submitting thread, holding up every submission in the line while
+    // it slept; frame generation needs Reflex's markers, not its sleep.)
     presented
 }
 

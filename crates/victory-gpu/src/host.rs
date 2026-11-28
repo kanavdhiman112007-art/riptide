@@ -7190,7 +7190,9 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        let closed = unsafe { self.list.Close() };
+        self.list.closed();
+        if let Err(e) = closed {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -7257,11 +7259,22 @@ impl HostList {
             give_batches(buffers);
         }
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+        let reset = if self.list.pristine() {
+            // Open and empty since it was made or last reset (a fresh list
+            // the title's list was given at its submission, `list::detach`):
+            // as it would be after the reset.
+            Ok(())
+        } else {
+            unsafe {
+                if self.list.is_open() {
+                    let _ = self.list.Close();
+                }
+                self.allocator
+                    .Reset()
+                    .and_then(|()| self.list.Reset(&self.allocator, None))
+            }
         };
+        self.list.opened();
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }

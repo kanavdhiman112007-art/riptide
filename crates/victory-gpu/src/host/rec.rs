@@ -44,11 +44,44 @@ pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// The list was used (anything recorded, closed, reset) since it was
+    /// made or [`Rec::opened`].
+    used: AtomicBool,
+    /// The list is open: made (lists are made open) or reset, not closed.
+    open: AtomicBool,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held(Vec::new())),
+            used: AtomicBool::new(false),
+            open: AtomicBool::new(true),
+        }
+    }
+
+    /// Open and empty: nothing used it since it was made or reset, and no
+    /// barrier is held for it. Resetting such a list again changes nothing.
+    pub(crate) fn pristine(&self) -> bool {
+        self.open.load(Relaxed) && !self.used.load(Relaxed) && !self.any.load(Relaxed)
+    }
+
+    /// Whether the list is open (made or reset, not closed since).
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Relaxed)
+    }
+
+    /// The list was closed.
+    pub(crate) fn closed(&self) {
+        self.open.store(false, Relaxed);
+    }
+
+    /// The list was reset: open and empty.
+    pub(crate) fn opened(&self) {
+        self.used.store(false, Relaxed);
+        self.open.store(true, Relaxed);
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -117,6 +150,9 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        if !self.used.load(Relaxed) {
+            self.used.store(true, Relaxed);
+        }
         if self.any.load(Relaxed) {
             self.flush();
         }
