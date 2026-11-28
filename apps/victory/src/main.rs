@@ -13,6 +13,14 @@ mod translate;
 #[cfg(windows)]
 mod warm;
 
+// The plain build's allocator: mimalloc's per-thread heaps in place of the
+// process heap, whose lock the submitting thread and the list threads took
+// on every growth of their vectors (6-7 % of the submitting thread, most of
+// it inside RtlReAllocateHeap). Diagnostics builds keep their counting one.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 
 use anyhow::Result;
