@@ -5337,6 +5337,10 @@ impl<'a> Lower<'a> {
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
+        self.lane_bit_at(at, lane, lo, hi)
+    }
+
+    fn lane_bit_at(&mut self, at: usize, lane: V, lo: V, hi: Option<V>) -> V {
         let (k31, k32, one, z) = (
             self.s.m.i32(31),
             self.s.m.i32(32),
@@ -5909,6 +5913,19 @@ impl<'a> Lower<'a> {
         (self.s.m.select(c, any, at, first), any)
     }
 
+    /// Whether the requested host lane is executing this operation in EXEC.
+    fn wave_active_at(&mut self, lane: V, guard: Option<V>) -> V {
+        let c = self.cur;
+        let ty = self.s.t.i32;
+        let ballot_ty = self.s.m.named_struct("dx.types.fouri32", vec![ty; 4]);
+        let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+        self.s.flags |= flags::WAVE_OPS;
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, ballot_ty, 116, &[on]);
+        let lo = self.s.m.extract(c, ballot, 0);
+        let hi = (self.s.wave_size != Some(32)).then(|| self.s.m.extract(c, ballot, 1));
+        self.lane_bit_at(c, lane, lo, hi)
+    }
+
     fn read_lane(&mut self, x: V, lane: V) -> V {
         self.s.op(
             self.cur,
@@ -6030,9 +6047,6 @@ impl<'a> Lower<'a> {
             // without them every shadowed light was multiplied by an empty
             // mask.) In host waves of 32 each host wave is one half of the
             // console wave, so the lane named is always in this host wave.
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
             self.cross_lane(false)?;
             let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
             let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
@@ -6051,14 +6065,12 @@ impl<'a> Lower<'a> {
             } else {
                 src
             };
-            let x = match guard {
-                Some(g) => {
-                    let z = self.s.m.i32(0);
-                    self.s.m.select(c, g, x, z)
-                }
-                None => x,
-            };
-            let r = self.read_lane(x, src);
+            let active = self.wave_active_at(src, guard);
+            let own = self.lane_index();
+            let safe_src = self.s.m.select(c, active, src, own);
+            let r = self.read_lane(x, safe_src);
+            let zero = self.s.m.i32(0);
+            let r = self.s.m.select(c, active, r, zero);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
