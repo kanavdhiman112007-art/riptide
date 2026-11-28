@@ -152,6 +152,33 @@ copy victory.example.toml victory.toml      # then set your paths, outside this 
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
+### Windows launcher
+
+```powershell
+cargo build --release --locked -p victory -p victory-launcher -p victory-autoconfig
+.\target\release\victory-launcher.exe
+```
+
+Select your game executable under **Game files**, then choose **Play**. The
+launcher looks for `victory.exe` alongside its settings by default. Select an
+existing shader cache to reuse your translated shaders and pipelines. For DLSS,
+select the folder containing your Streamline DLLs.
+
+**Auto-configure this PC** sets a starting profile from your CPU, GPU, memory
+and display. You can edit the recommendations before saving. The standalone
+tool updates the same `launcher-settings.toml` beside the two programs.
+
+```powershell
+.\target\release\victory-autoconfig.exe --preview
+.\target\release\victory-autoconfig.exe
+```
+
+Both programs accept `--settings FILE` for a different settings file. The
+standalone tool preserves file locations and advanced overrides. Run it with
+`--help` to see the options for supplying paths.
+
+### Command-line workflow
+
 From the repository root, translate the shaders and warm the pipelines (each can
 be stopped and resumed). With `game_dir` set in `victory.toml`, the shader
 command scans that directory. To scan one archive, pass its quoted path, for
@@ -168,8 +195,9 @@ Then play on the Series S profile, the one every session above uses:
 scripts\play.ps1 -Exe <path of your copy's executable> -Console series-s
 ```
 
-`Play-VIctory.cmd` takes the same options from a Command Prompt; on a double-click
-PowerShell asks for the executable's path.
+`Play-VIctory.cmd` forwards command-line options to the PowerShell script.
+With no arguments it opens the Windows launcher when built, or prompts for
+the executable's path using PowerShell.
 
 | Option | What it does |
 |---|---|
