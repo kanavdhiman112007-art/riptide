@@ -1,11 +1,15 @@
 [package]
 name = "victory-autoconfig"
-description = "Detects this PC and writes the launcher's settings for it."
+description = "Detects this PC and writes Riptide's launcher settings."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "riptide-autoconfig"
+path = "src/main.rs"
 
 [dependencies]
 victory-settings = { path = "../../crates/victory-settings" }

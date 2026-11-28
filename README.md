@@ -1,6 +1,6 @@
-# Vice-Tay
+# Riptide
 
-Vice-Tay runs an Xbox Series title natively on Windows, from files you supply,
+Riptide runs an Xbox Series title natively on Windows, from files you supply,
 through [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer:
 it loads the console executable, answers its system calls and translates its
 GPU work to Direct3D 12. This tree is tuned and fixed on one PC, an RTX 4090
@@ -8,7 +8,7 @@ with a Ryzen 9 9950X3D and 48 GB of RAM, toward one goal: the open world at
 30 frames a second, with the picture right, fully playable.
 
 **No game files, code or assets are in this repository.** You need your own
-copy of the game. Vice-Tay is not affiliated with or endorsed by the game's
+copy of the game. Riptide is not affiliated with or endorsed by the game's
 developer or publisher.
 
 > [!TIP]
@@ -152,11 +152,11 @@ copy victory.example.toml victory.toml      # then set your paths, outside this 
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-### Windows launcher
+### Riptide launcher
 
 ```powershell
 cargo build --release --locked -p victory -p victory-launcher -p victory-autoconfig
-.\target\release\victory-launcher.exe
+.\target\release\riptide-launcher.exe
 ```
 
 Select your game executable under **Game files**, then choose **Play**. The
@@ -169,8 +169,8 @@ and display. You can edit the recommendations before saving. The standalone
 tool updates the same `launcher-settings.toml` beside the two programs.
 
 ```powershell
-.\target\release\victory-autoconfig.exe --preview
-.\target\release\victory-autoconfig.exe
+.\target\release\riptide-autoconfig.exe --preview
+.\target\release\riptide-autoconfig.exe
 ```
 
 Both programs accept `--settings FILE` for a different settings file. The
@@ -219,8 +219,8 @@ recording one frame and running it again: [docs/replay.md](docs/replay.md).
 
 ## How this tree is built
 
-Vice-Tay is published as a repository of its own, not as a GitHub fork, with the
-whole history of the trees it comes from. It started from codec-d/cool_fox (now
+Riptide builds on [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) and carries
+its history. Vice-Tay started from codec-d/cool_fox (now
 taken down), which is [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)
 with work for NVIDIA cards on top. New work from avatarmanz is merged as it lands,
 and changes from other forks and our own fixes come in through pull requests,

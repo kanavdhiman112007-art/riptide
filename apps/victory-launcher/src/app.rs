@@ -156,7 +156,7 @@ impl Launcher {
     fn nav(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             theme::logo(ui);
-            ui.label(RichText::new("VIctory").size(25.0).strong());
+            ui.label(RichText::new("Riptide").size(25.0).strong());
         });
         ui.add_space(34.0);
         for page in Page::ALL {
@@ -243,7 +243,7 @@ impl Launcher {
         } else {
             theme::heading(
                 ui,
-                "Set up VIctory",
+                "Set up Riptide",
                 "Select your runtime build and the game executable to get started.",
             );
             if ui.button("Choose game files").clicked() {

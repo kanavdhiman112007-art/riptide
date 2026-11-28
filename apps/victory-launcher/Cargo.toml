@@ -1,11 +1,15 @@
 [package]
 name = "victory-launcher"
-description = "The launcher: settings in a window, then the title."
+description = "Riptide's Windows launcher."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "riptide-launcher"
+path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 victory-settings = { path = "../../crates/victory-settings" }

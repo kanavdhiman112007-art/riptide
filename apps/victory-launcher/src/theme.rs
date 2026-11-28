@@ -71,15 +71,22 @@ pub fn section(ui: &mut egui::Ui, title: &str) {
 pub fn logo(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 8, AMBER_SURFACE);
-    let points = [
-        rect.min + egui::vec2(8.0, 10.0),
-        rect.min + egui::vec2(16.5, 25.0),
-        rect.min + egui::vec2(26.0, 8.0),
-    ];
-    ui.painter().add(egui::Shape::line(
-        points.to_vec(),
-        Stroke::new(3.0_f32, AMBER),
-    ));
+    for y in [0.0, 7.0] {
+        let points = [
+            [7.0, 14.0],
+            [12.0, 11.0],
+            [17.0, 11.0],
+            [22.0, 14.0],
+            [27.0, 11.0],
+        ];
+        ui.painter().add(egui::Shape::line(
+            points
+                .into_iter()
+                .map(|[x, offset]| rect.min + egui::vec2(x, y + offset))
+                .collect(),
+            Stroke::new(2.0_f32, AMBER),
+        ));
+    }
 }
 
 pub fn play_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> egui::Response {

@@ -30,10 +30,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("Provide a settings file after --settings.")?;
             std::path::absolute(path)?
         }
-        _ => return Err("Usage: victory-launcher [--settings FILE]".into()),
+        _ => return Err("Usage: riptide-launcher [--settings FILE]".into()),
     };
     if args.next().is_some() {
-        return Err("Usage: victory-launcher [--settings FILE]".into());
+        return Err("Usage: riptide-launcher [--settings FILE]".into());
     }
 
     let options = eframe::NativeOptions {
@@ -43,7 +43,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     eframe::run_native(
-        "VIctory Launcher",
+        "Riptide Launcher",
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
@@ -55,5 +55,5 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("The VIctory launcher runs on Windows.");
+    eprintln!("The Riptide launcher runs on Windows.");
 }

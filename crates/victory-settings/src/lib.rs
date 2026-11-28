@@ -442,7 +442,7 @@ impl Settings {
         self.validate_overrides()?;
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         Ok(format!(
-            "# VIctory launcher settings. Relative paths start beside this file.\n\
+            "# Riptide launcher settings. Relative paths start beside this file.\n\
              # [extra] overrides VICTORY_* variables. An empty value clears a variable.\n\n{body}"
         ))
     }

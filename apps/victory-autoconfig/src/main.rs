@@ -4,9 +4,9 @@ use anyhow::Result;
 use clap::Parser;
 use victory_settings::{Settings, default_file, hardware, recommend};
 
-/// Detect this PC and apply recommended settings to the VIctory launcher.
+/// Detect this PC and apply recommended settings to the Riptide launcher.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "riptide-autoconfig", version)]
 struct Options {
     /// Launcher settings file (defaults to launcher-settings.toml beside this program).
     #[arg(long, value_name = "FILE")]

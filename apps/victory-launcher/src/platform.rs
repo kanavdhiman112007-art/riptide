@@ -111,7 +111,7 @@ pub fn show_error(message: &str) {
         MessageBoxW(
             None,
             PCWSTR(message.as_ptr()),
-            w!("VIctory Launcher"),
+            w!("Riptide Launcher"),
             MB_OK | MB_ICONERROR,
         );
     }
