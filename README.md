@@ -162,11 +162,22 @@ cargo build --release --locked -p victory -p victory-launcher -p victory-autocon
 Select your game executable under **Game files**, then choose **Play**. The
 launcher looks for `victory.exe` alongside its settings by default. Select an
 existing shader cache to reuse your translated shaders and pipelines. For DLSS,
-select the folder containing your Streamline DLLs.
+select the folder containing your Streamline DLLs. Settings save as you change
+them. While the game starts, **Home** shows its progress: shaders compiled,
+loading, menus, then the frame rate in game. `--play` starts the game as soon as
+the launcher opens, and `--page graphics` (or `performance`, `files`,
+`advanced`) opens on another page.
 
-**Auto-configure this PC** sets a starting profile from your CPU, GPU, memory
-and display. You can edit the recommendations before saving. The standalone
-tool updates the same `launcher-settings.toml` beside the two programs.
+Frame generation is off by default. With it on, faces can render too bright
+(a flat white patch where sunlight falls on skin); turn it on under
+**Graphics** > **Frame generation** only if you accept that for now. For NVIDIA
+DLSS 4.5 Dynamic Multi Frame Generation, select **DLSS 4.5 Dynamic**, then the
+maximum multiplier and a target frame rate (0 targets the display's refresh
+rate). It needs supported NVIDIA hardware, drivers and Streamline 2.14 or later.
+
+**Configure for this PC** on **Home** sets threads, video memory and DLSS from
+your CPU, GPU, memory and display. The standalone tool updates the same
+`launcher-settings.toml` beside the two programs.
 
 ```powershell
 .\target\release\riptide-autoconfig.exe --preview

@@ -61,28 +61,22 @@ fn memory_for(vram: u32) -> Memory {
     memory
 }
 
-fn upscaling_for(pc: &Hardware, vram: u32) -> Upscaling {
+fn upscaling_for(pc: &Hardware, _vram: u32) -> Upscaling {
     let name = pc.gpu.to_ascii_lowercase();
     let rtx = pc.vendor == Vendor::Nvidia && name.contains("rtx ");
-    // Only suggest frame generation for known GeForce families. Streamline
-    // still checks the installed driver and feature support when it starts.
-    let generation = name
-        .split_once("geforce rtx ")
-        .and_then(|(_, model)| model.chars().next());
-    let frame_gen = match (rtx, generation, pc.refresh_hz, vram) {
-        (true, Some('5'), 50.., 8..) => FrameGen::X4,
-        (true, Some('4'), 50.., 8..) => FrameGen::X2,
-        _ => FrameGen::Off,
-    };
     Upscaling {
         dlss: match (rtx, pc.height) {
             (false, _) => Dlss::Off,
             (true, 1920..) => Dlss::Performance,
             _ => Dlss::Balanced,
         },
-        frame_gen,
-        fg_dynamic: frame_gen == FrameGen::X4,
-        fg_target_fps: if frame_gen == FrameGen::X4 { 40 } else { 0 },
+        // Frame generation stays off whatever the card: with it running, the
+        // real frames light faces wrong (a flat white patch where the sun
+        // falls on skin, runs fgon/fgoff of 2026-11-28 on an RTX 5070), so
+        // players turn it on themselves until that is fixed.
+        frame_gen: FrameGen::Off,
+        fg_dynamic: false,
+        fg_target_fps: 0,
         ..Upscaling::default()
     }
 }
@@ -120,17 +114,23 @@ mod tests {
     }
 
     #[test]
-    fn geforce_generations_get_different_frame_generation_limits() {
+    fn frame_generation_is_never_recommended_while_it_lights_faces_wrong() {
         let mut pc = Hardware {
             vendor: Vendor::Nvidia,
             gpu: "NVIDIA GeForce RTX 5070".into(),
             vram_mb: 12 * 1024,
+            refresh_hz: 200,
             ..Hardware::default()
         };
-        assert_eq!(upscaling_for(&pc, 12).frame_gen, FrameGen::X4);
-        pc.gpu = "NVIDIA GeForce RTX 4070 Laptop GPU".into();
-        assert_eq!(upscaling_for(&pc, 12).frame_gen, FrameGen::X2);
-        pc.gpu = "NVIDIA GeForce RTX 3070".into();
-        assert_eq!(upscaling_for(&pc, 12).frame_gen, FrameGen::Off);
+        for gpu in [
+            "NVIDIA GeForce RTX 5070",
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            "NVIDIA GeForce RTX 3070",
+        ] {
+            pc.gpu = gpu.into();
+            let up = upscaling_for(&pc, 12);
+            assert_eq!(up.frame_gen, FrameGen::Off, "{gpu}");
+            assert_ne!(up.dlss, Dlss::Off, "{gpu}");
+        }
     }
 }

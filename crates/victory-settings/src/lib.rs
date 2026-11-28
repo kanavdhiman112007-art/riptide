@@ -129,7 +129,7 @@ impl Dlss {
     }
 }
 
-/// DLSS Frame Generation: generated frames per real one, at most.
+/// DLSS output multiplier, including the rendered frame.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum FrameGen {
@@ -140,7 +140,7 @@ pub enum FrameGen {
 }
 
 impl FrameGen {
-    pub const ALL: [FrameGen; 4] = [FrameGen::Off, FrameGen::X2, FrameGen::X3, FrameGen::X4];
+    pub const MULTIPLIERS: [FrameGen; 3] = [FrameGen::X2, FrameGen::X3, FrameGen::X4];
 
     pub fn env(self) -> &'static str {
         match self {
@@ -154,9 +154,31 @@ impl FrameGen {
     pub fn label(self) -> &'static str {
         match self {
             FrameGen::Off => "Off",
-            FrameGen::X2 => "Up to 2x",
-            FrameGen::X3 => "Up to 3x",
-            FrameGen::X4 => "Up to 4x",
+            FrameGen::X2 => "2×",
+            FrameGen::X3 => "3×",
+            FrameGen::X4 => "4×",
+        }
+    }
+}
+
+/// The launcher's mode selector, derived from the existing settings fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameGenMode {
+    Off,
+    Fixed,
+    Adaptive,
+    Dlss45Dynamic,
+}
+
+impl FrameGenMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Fixed, Self::Adaptive, Self::Dlss45Dynamic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fixed => "Fixed multiplier",
+            Self::Adaptive => "Adaptive target",
+            Self::Dlss45Dynamic => "DLSS 4.5 Dynamic",
         }
     }
 }
@@ -265,6 +287,43 @@ impl Default for Upscaling {
             fg_target_fps: 40,
             hudless: true,
             reflex_sleep: false,
+        }
+    }
+}
+
+impl Upscaling {
+    pub fn frame_gen_mode(&self) -> FrameGenMode {
+        if self.dlss == Dlss::Off || self.frame_gen == FrameGen::Off {
+            FrameGenMode::Off
+        } else if self.fg_dynamic {
+            FrameGenMode::Dlss45Dynamic
+        } else if self.fg_target_fps != 0 {
+            FrameGenMode::Adaptive
+        } else {
+            FrameGenMode::Fixed
+        }
+    }
+
+    pub fn set_frame_gen_mode(&mut self, mode: FrameGenMode) {
+        if mode == FrameGenMode::Off {
+            self.frame_gen = FrameGen::Off;
+            return;
+        }
+        if self.dlss == Dlss::Off {
+            self.dlss = Dlss::Balanced;
+        }
+        self.fg_dynamic = mode == FrameGenMode::Dlss45Dynamic;
+        if self.frame_gen == FrameGen::Off {
+            self.frame_gen = if self.fg_dynamic {
+                FrameGen::X4
+            } else {
+                FrameGen::X2
+            };
+        }
+        match mode {
+            FrameGenMode::Fixed => self.fg_target_fps = 0,
+            FrameGenMode::Adaptive if self.fg_target_fps == 0 => self.fg_target_fps = 40,
+            _ => {}
         }
     }
 }
@@ -496,7 +555,8 @@ impl Settings {
         let u = &self.upscaling;
         set("VICTORY_DLSS", u.dlss.env().to_string());
         set("VICTORY_DLSS_PRESET", u.preset.trim().to_string());
-        let fg = if u.dlss == Dlss::Off {
+        let mode = u.frame_gen_mode();
+        let fg = if mode == FrameGenMode::Off {
             FrameGen::Off
         } else {
             u.frame_gen
@@ -504,7 +564,7 @@ impl Settings {
         set("VICTORY_DLSS_FG", fg.env().to_string());
         set(
             "VICTORY_DLSS_FG_DYNAMIC",
-            if fg != FrameGen::Off && u.fg_dynamic {
+            if mode == FrameGenMode::Dlss45Dynamic {
                 "1".into()
             } else {
                 String::new()
@@ -675,6 +735,40 @@ mod tests {
         let env = s.env();
         assert_eq!(env["VICTORY_DLSS_FG"], "0");
         assert_eq!(env["VICTORY_DLSS_FG_DYNAMIC"], "");
+    }
+
+    #[test]
+    fn choosing_dlss_45_dynamic_enables_dlss_and_sets_native_dynamic_flags() {
+        let mut settings = Settings::default();
+        settings.upscaling.dlss = Dlss::Off;
+        settings.upscaling.frame_gen = FrameGen::Off;
+        settings
+            .upscaling
+            .set_frame_gen_mode(FrameGenMode::Dlss45Dynamic);
+        let env = settings.env();
+        assert_eq!(
+            settings.upscaling.frame_gen_mode(),
+            FrameGenMode::Dlss45Dynamic
+        );
+        assert_eq!(env["VICTORY_DLSS"], "balanced");
+        assert_eq!(env["VICTORY_DLSS_FG"], "4");
+        assert_eq!(env["VICTORY_DLSS_FG_DYNAMIC"], "1");
+        assert_eq!(env["VICTORY_DLSS_FG_TARGET_FPS"], "40");
+
+        settings.upscaling.set_frame_gen_mode(FrameGenMode::Fixed);
+        let env = settings.env();
+        assert_eq!(env["VICTORY_DLSS_FG_DYNAMIC"], "");
+        assert_eq!(env["VICTORY_DLSS_FG_TARGET_FPS"], "");
+    }
+
+    #[test]
+    fn old_target_based_settings_still_choose_the_runtime_adaptive_mode() {
+        let mut settings = Settings::default();
+        settings.upscaling.fg_dynamic = false;
+        assert_eq!(settings.upscaling.frame_gen_mode(), FrameGenMode::Adaptive);
+        let env = settings.env();
+        assert_eq!(env["VICTORY_DLSS_FG_DYNAMIC"], "");
+        assert_eq!(env["VICTORY_DLSS_FG_TARGET_FPS"], "40");
     }
 
     #[test]

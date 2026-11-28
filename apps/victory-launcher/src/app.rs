@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
 
-use eframe::egui::{self, Button, Color32, RichText, Ui};
+use eframe::egui::{self, Color32, RichText, Sense, Ui, pos2, vec2};
 use victory_settings::hardware::{self, Hardware};
-use victory_settings::{Dlss, FrameGen, Settings, launch, recommend};
+use victory_settings::{Dlss, FrameGenMode, Settings, launch, recommend};
 
+use crate::monitor::{Monitor, Stage};
 use crate::theme::{
-    self, AMBER, AMBER_SURFACE, CANVAS, GREEN, LINE, MUTED, RAIL, RED, SURFACE, TEXT,
+    self, ACCENT, CANVAS, CARD_HOVER, ERROR, Icon, RAIL, SELECTED, SUCCESS, TEXT, TEXT_2, WARNING,
 };
 use crate::{platform, views};
 
@@ -31,11 +32,21 @@ impl Page {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
+            Self::Overview => "Home",
             Self::Graphics => "Graphics",
             Self::Performance => "Performance",
             Self::Files => "Game files",
             Self::Advanced => "Advanced",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Overview => Icon::Home,
+            Self::Graphics => Icon::Display,
+            Self::Performance => Icon::Bolt,
+            Self::Files => Icon::Folder,
+            Self::Advanced => Icon::Sliders,
         }
     }
 }
@@ -49,6 +60,10 @@ pub struct Launcher {
     notice: Option<(Color32, String)>,
     extra_key: String,
     running: Option<Child>,
+    /// The run started last (kept after it ends, for its last state).
+    monitor: Option<Monitor>,
+    /// Start the game at the first frame (`--play`).
+    autostart: bool,
 }
 
 impl Launcher {
@@ -62,12 +77,32 @@ impl Launcher {
             notice: None,
             extra_key: String::new(),
             running: None,
+            monitor: None,
+            autostart: false,
         };
         app.reload();
         if app.saved.is_some() && !app.file.is_file() {
             recommend::apply(&mut app.settings, &app.pc);
         }
         app
+    }
+
+    /// Opens on another page (`--page home|graphics|performance|files|advanced`).
+    pub fn on_page(mut self, name: &str) -> Self {
+        self.page = match name.to_ascii_lowercase().as_str() {
+            "graphics" => Page::Graphics,
+            "performance" => Page::Performance,
+            "files" | "game-files" => Page::Files,
+            "advanced" => Page::Advanced,
+            _ => Page::Overview,
+        };
+        self
+    }
+
+    /// Starts the game as soon as the window shows (`--play`).
+    pub fn play_on_start(mut self) -> Self {
+        self.autostart = true;
+        self
     }
 
     fn reload(&mut self) {
@@ -79,7 +114,7 @@ impl Launcher {
             }
             Err(error) => {
                 self.saved = None;
-                self.notice = Some((RED, format!("Couldn't read the settings file. {error}")));
+                self.notice = Some((ERROR, format!("Couldn't read the settings file. {error}")));
             }
         }
     }
@@ -91,16 +126,17 @@ impl Launcher {
             || !self.file.is_file()
     }
 
+    /// Writes the settings (they save as they change, as in Windows Settings).
     fn save(&mut self) -> Result<(), String> {
         let current = Settings::load(&self.file)?;
-        if self.saved.as_ref() != Some(&current) {
+        if self.file.is_file() && self.saved.as_ref() != Some(&current) {
             return Err(
-                "The settings file changed on disk. Reload it from Advanced before saving.".into(),
+                "The settings file changed on disk. Reload it from Advanced to keep editing."
+                    .into(),
             );
         }
         self.settings.save(&self.file)?;
         self.saved = Some(self.settings.clone());
-        self.notice = Some((GREEN, "Settings saved.".into()));
         Ok(())
     }
 
@@ -112,12 +148,20 @@ impl Launcher {
             self.save()?;
         } else if self.saved.as_ref() != Some(&Settings::load(&self.file)?) {
             return Err(
-                "New settings are available on disk. Reload them from Advanced before playing."
-                    .into(),
+                "New settings are on disk. Reload them from Advanced before playing.".into(),
             );
         }
+        let log = if self.settings.launch.show_console {
+            None
+        } else {
+            launch::resolve_path(&self.file, &self.settings.paths.log_file)
+        };
+        // Follows what the log gains from here on.
+        let monitor = Monitor::new(log);
         self.running = Some(launch::start(&self.settings, &self.file)?);
+        self.monitor = Some(monitor);
         self.notice = None;
+        self.page = Page::Overview;
         if self.settings.launch.close_on_launch {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -125,25 +169,31 @@ impl Launcher {
     }
 
     fn poll_child(&mut self, ctx: &egui::Context) {
+        if let Some(monitor) = self.monitor.as_mut() {
+            monitor.poll();
+        }
         if let Some(child) = self.running.as_mut() {
             match child.try_wait() {
-                Ok(None) => ctx.request_repaint_after(Duration::from_millis(400)),
+                Ok(None) => ctx.request_repaint_after(Duration::from_millis(500)),
                 Ok(Some(status)) => {
                     self.running = None;
-                    self.notice = if status.success() {
-                        Some((MUTED, "VIctory closed.".into()))
-                    } else {
-                        Some((
-                            RED,
-                            format!(
-                                "VIctory exited with {status}. Open the run log from Overview for details."
-                            ),
-                        ))
-                    };
+                    if let Some(monitor) = self.monitor.as_mut() {
+                        monitor.poll();
+                    }
+                    if !status.success() {
+                        let detail = self
+                            .monitor
+                            .as_ref()
+                            .and_then(|m| m.last_error.clone())
+                            .unwrap_or_default();
+                        self.notice = Some((
+                            ERROR,
+                            format!("The game stopped unexpectedly ({status}). {detail}"),
+                        ));
+                    }
                 }
                 Err(error) => {
-                    self.notice =
-                        Some((RED, format!("Couldn't check the runtime process. {error}")))
+                    self.notice = Some((ERROR, format!("Couldn't check the game. {error}")))
                 }
             }
         }
@@ -153,235 +203,366 @@ impl Launcher {
         launch::resolve_path(&self.file, value).is_some_and(|path| path.is_file())
     }
 
+    fn ready(&self) -> bool {
+        self.saved.is_some()
+            && self.has_file(&self.settings.paths.victory_exe)
+            && self.has_file(&self.settings.paths.game_exe)
+    }
+
     fn nav(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            theme::logo(ui);
-            ui.label(RichText::new("Riptide").size(25.0).strong());
+            theme::mark(ui, 26.0);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Riptide")
+                    .font(theme::semibold(17.0))
+                    .color(TEXT),
+            );
         });
-        ui.add_space(34.0);
+        ui.add_space(24.0);
         for page in Page::ALL {
             let selected = self.page == page;
-            let entry =
-                Button::new(RichText::new(page.label()).color(if selected { AMBER } else { TEXT }))
-                    .min_size(egui::vec2(ui.available_width(), 39.0))
-                    .fill(if selected { AMBER_SURFACE } else { RAIL })
-                    .stroke(if selected {
-                        egui::Stroke::new(1.0_f32, AMBER_SURFACE)
-                    } else {
-                        egui::Stroke::NONE
-                    })
-                    .selected(selected);
-            let response = ui.add(entry);
-            if response.has_focus() || response.hovered() {
-                let color = if response.has_focus() { AMBER } else { LINE };
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+            if selected {
+                ui.painter().rect_filled(rect, 4, SELECTED);
+            } else if response.hovered() {
+                ui.painter().rect_filled(rect, 4, CARD_HOVER);
+            }
+            let color = if selected { ACCENT } else { TEXT };
+            let icon = egui::Rect::from_center_size(
+                pos2(rect.left() + 22.0, rect.center().y),
+                vec2(17.0, 17.0),
+            );
+            theme::draw_icon(ui, icon, page.icon(), color);
+            ui.painter().text(
+                pos2(rect.left() + 44.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                page.label(),
+                if selected {
+                    theme::semibold(14.0)
+                } else {
+                    egui::FontId::proportional(14.0)
+                },
+                color,
+            );
+            if response.has_focus() {
                 ui.painter().rect_stroke(
-                    response.rect,
-                    5,
-                    egui::Stroke::new(1.0_f32, color),
+                    rect,
+                    4,
+                    egui::Stroke::new(2.0_f32, TEXT),
                     egui::StrokeKind::Inside,
                 );
             }
             if response.clicked() {
                 self.page = page;
             }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    selected,
+                    page.label(),
+                )
+            });
+            ui.add_space(2.0);
         }
-    }
-
-    fn footer(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &egui::Context,
-        files_ready: bool,
-    ) -> Result<(), String> {
-        let active = self.running.is_some();
-        let dirty = self.dirty();
-        let loaded = self.saved.is_some();
-        let status = if active && dirty {
-            ("Edits apply on the next launch", AMBER)
-        } else if active {
-            ("VIctory is running", GREEN)
-        } else if !loaded {
-            ("Settings file needs attention", RED)
-        } else if !files_ready {
-            ("Choose your game files", AMBER)
-        } else if dirty {
-            ("Unsaved settings", AMBER)
-        } else {
-            ("Settings saved", GREEN)
-        };
-        ui.horizontal_centered(|ui| -> Result<(), String> {
-            ui.colored_label(status.1, status.0);
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| -> Result<(), String> {
-                    if theme::play_button(
-                        ui,
-                        loaded && files_ready && !active,
-                        if active { "Running" } else { "Play" },
-                    )
-                    .clicked()
-                    {
-                        self.play(ctx)?;
-                    }
-                    if ui
-                        .add_enabled(loaded && dirty, Button::new("Save settings"))
-                        .clicked()
-                    {
-                        self.save()?;
-                    }
-                    Ok(())
-                },
-            )
-            .inner
-        })
-        .inner
-    }
-
-    fn overview(&mut self, ui: &mut Ui, files_ready: bool) {
-        if files_ready {
-            theme::heading(ui, "Ready to play", "");
-        } else {
-            theme::heading(
-                ui,
-                "Set up Riptide",
-                "Select your runtime build and the game executable to get started.",
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.label(
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .size(12.0)
+                    .color(TEXT_2),
             );
-            if ui.button("Choose game files").clicked() {
-                self.page = Page::Files;
-            }
-            ui.add_space(13.0);
+            let (text, color) = if self.saved.is_none() {
+                ("Settings file needs attention", ERROR)
+            } else {
+                ("Settings save automatically", TEXT_2)
+            };
+            ui.label(RichText::new(text).size(12.0).color(color));
+        });
+    }
+
+    /// Play: big on Home, compact in the other pages' headers.
+    fn play_button(&mut self, ui: &mut Ui, ctx: &egui::Context, size: egui::Vec2) {
+        let active = self.running.is_some();
+        let label = if active { "Running" } else { "Play" };
+        if theme::accent_button(ui, self.ready() && !active, label, size).clicked()
+            && let Err(error) = self.play(ctx)
+        {
+            self.notice = Some((ERROR, error));
         }
+    }
 
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(egui::Stroke::new(1.0_f32, LINE))
-            .corner_radius(12)
-            .inner_margin(egui::Margin::same(21))
-            .show(ui, |ui| {
-                theme::section(ui, "This PC");
-                ui.add_space(8.0);
-                ui.columns(2, |cols| {
-                    let pc = &self.pc;
-                    detail(&mut cols[0], "Graphics", &pc.gpu);
-                    let vram = if pc.vram_mb == 0 {
-                        "Unknown".into()
-                    } else {
-                        format!("{:.0} GiB", pc.vram_mb as f64 / 1024.0)
-                    };
-                    detail(&mut cols[0], "Dedicated video memory", &vram);
-
-                    detail(&mut cols[1], "Processor", &pc.cpu);
-                    let ram = if pc.ram_gb > 0.0 {
-                        format!(", {:.0} GiB RAM", pc.ram_gb)
-                    } else {
-                        String::new()
-                    };
-                    detail(
-                        &mut cols[1],
-                        "CPU and memory",
-                        &format!("{} cores / {} threads{ram}", pc.cores, pc.threads),
-                    );
-                });
-                if self.pc.width != 0 {
-                    detail(
-                        ui,
-                        "Primary display",
-                        &format!(
-                            "{} × {}  ·  {} Hz",
-                            self.pc.width, self.pc.height, self.pc.refresh_hz
-                        ),
-                    );
-                }
-                ui.add_space(7.0);
-                if ui.button("Auto-configure this PC").clicked() {
-                    self.pc = hardware::detect();
-                    recommend::apply(&mut self.settings, &self.pc);
-                    self.notice = Some((
-                        GREEN,
-                        "Recommended settings applied. Save or play to keep them.".into(),
-                    ));
+    fn home(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let active = self.running.is_some();
+        let ready = self.ready();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                let stage = self.monitor.as_ref().map(|m| m.stage);
+                let title = if active {
+                    match stage {
+                        Some(Stage::Playing) => "Playing",
+                        Some(Stage::Menus) => "In menus",
+                        Some(Stage::Console) => "Running",
+                        _ => "Starting the game",
+                    }
+                } else if ready {
+                    "Ready to play"
+                } else {
+                    "Set up your game"
+                };
+                ui.label(RichText::new(title).font(theme::bold(40.0)).color(TEXT));
+                let line = if active {
+                    "The game is running with the settings below.".to_string()
+                } else if ready {
+                    match self.settings.profile.trim() {
+                        "" => "Press Play to start the game.".to_string(),
+                        profile => format!("{profile}. Settings save automatically."),
+                    }
+                } else {
+                    "Choose the VIctory runtime and your game's executable under Game files."
+                        .to_string()
+                };
+                ui.label(RichText::new(line).color(TEXT_2));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ready || active {
+                    self.play_button(ui, ctx, vec2(200.0, 56.0));
+                } else if theme::button(ui, true, "Choose game files").clicked() {
+                    self.page = Page::Files;
                 }
             });
+        });
+        ui.add_space(28.0);
 
-        ui.add_space(18.0);
-        theme::section(ui, "Launch configuration");
-        let upscaling = &self.settings.upscaling;
-        let graphics = if upscaling.dlss == Dlss::Off {
-            "DLSS off".into()
-        } else {
-            format!("DLSS {}", upscaling.dlss.label())
-        };
-        let configuration = format!(
-            "{}  ·  {graphics}",
-            views::console_label(self.settings.display.console)
+        if let Some(monitor) = &self.monitor {
+            theme::group(ui, "Current run");
+            self.run_card(ui, monitor, active);
+            ui.add_space(12.0);
+        }
+
+        theme::group(ui, "Launch settings");
+        let s = &self.settings;
+        let graphics = self.summary();
+        let performance = format!(
+            "Run-ahead {} · {} command-list threads · {} MB buffer cache",
+            if s.performance.run_ahead { "on" } else { "off" },
+            s.performance.list_threads,
+            s.memory.card_buffers_mb
         );
-        ui.label(RichText::new(configuration).color(TEXT));
-        if upscaling.dlss != Dlss::Off && upscaling.frame_gen != FrameGen::Off {
-            ui.label(
-                RichText::new(format!(
-                    "Frame generation {}.",
-                    upscaling.frame_gen.label().to_lowercase()
-                ))
-                .color(MUTED),
-            );
+        let files = if self.has_file(&s.paths.game_exe) && self.has_file(&s.paths.victory_exe) {
+            "Runtime and game found".to_string()
+        } else {
+            "Choose the runtime and your game's executable".to_string()
+        };
+        if theme::link(ui, Icon::Display, "Graphics", &graphics).clicked() {
+            self.page = Page::Graphics;
         }
-        if !self.settings.profile.is_empty() {
-            ui.label(RichText::new(&self.settings.profile).color(MUTED));
+        if theme::link(ui, Icon::Bolt, "Performance", &performance).clicked() {
+            self.page = Page::Performance;
         }
-        if !self.settings.extra.is_empty() {
-            ui.colored_label(AMBER, "Advanced overrides are active.");
-        }
-        if upscaling.dlss != Dlss::Off && !launch::streamline_available(&self.settings, &self.file)
-        {
-            ui.colored_label(
-                AMBER,
-                "Select your Streamline folder in Game files to enable DLSS.",
-            );
+        if theme::link(ui, Icon::Folder, "Game files", &files).clicked() {
+            self.page = Page::Files;
         }
 
-        ui.add_space(8.0);
-        let log = launch::resolve_path(&self.file, &self.settings.paths.log_file);
-        if ui
-            .add_enabled(
+        theme::group(ui, "This PC");
+        let pc = self.pc.clone();
+        theme::card(ui, None, |ui| {
+            let rows = [
+                (
+                    "Graphics card",
+                    if pc.vram_mb == 0 {
+                        pc.gpu.clone()
+                    } else {
+                        format!("{} · {:.0} GB", pc.gpu.trim(), pc.vram_mb as f64 / 1024.0)
+                    },
+                ),
+                (
+                    "Processor",
+                    format!(
+                        "{} · {} cores, {} threads",
+                        pc.cpu.trim(),
+                        pc.cores,
+                        pc.threads
+                    ),
+                ),
+                (
+                    "Memory",
+                    format!(
+                        "{:.0} GB RAM · {:.0} GB commit limit",
+                        pc.ram_gb, pc.commit_gb
+                    ),
+                ),
+                (
+                    "Display",
+                    if pc.width == 0 {
+                        "Unknown".into()
+                    } else {
+                        format!("{} × {} at {} Hz", pc.width, pc.height, pc.refresh_hz)
+                    },
+                ),
+            ];
+            egui::Grid::new("pc")
+                .num_columns(2)
+                .spacing(vec2(24.0, 8.0))
+                .show(ui, |ui| {
+                    for (name, value) in rows {
+                        ui.label(RichText::new(name).color(TEXT_2));
+                        ui.label(RichText::new(value).color(TEXT));
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, !active, "Configure for this PC").clicked() {
+                    self.pc = hardware::detect();
+                    recommend::apply(&mut self.settings, &self.pc);
+                    self.notice = Some((SUCCESS, "Settings for this PC applied.".into()));
+                }
+                ui.label(
+                    RichText::new("Sets threads, video memory and DLSS from your hardware.")
+                        .size(12.0)
+                        .color(TEXT_2),
+                );
+            });
+        });
+        if !self.settings.extra.is_empty() {
+            ui.label(
+                RichText::new("Advanced overrides are active.")
+                    .size(12.0)
+                    .color(WARNING),
+            );
+        }
+    }
+
+    /// One line on how the game will start.
+    fn summary(&self) -> String {
+        let s = &self.settings;
+        let dlss = if s.upscaling.dlss == Dlss::Off {
+            "DLSS off".to_string()
+        } else {
+            format!("DLSS {}", s.upscaling.dlss.label())
+        };
+        let mode = s.upscaling.frame_gen_mode();
+        let fg = if mode == FrameGenMode::Off {
+            "frame generation off".to_string()
+        } else {
+            format!("{} {}", mode.label(), s.upscaling.frame_gen.label())
+        };
+        format!(
+            "{} · {dlss} · {fg}",
+            views::console_label(s.display.console)
+        )
+    }
+
+    fn run_card(&self, ui: &mut Ui, monitor: &Monitor, active: bool) {
+        theme::card(ui, None, |ui| {
+            let secs = monitor.elapsed().as_secs();
+            ui.horizontal(|ui| {
+                let stage = if active {
+                    monitor.stage.label()
+                } else {
+                    "Finished"
+                };
+                ui.label(RichText::new(stage).font(theme::semibold(18.0)).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{}:{:02}", secs / 60, secs % 60)).color(TEXT_2),
+                    );
+                });
+            });
+            if monitor.stage != Stage::Console {
+                let steps = [
+                    Stage::Compiling,
+                    Stage::Loading,
+                    Stage::Menus,
+                    Stage::Playing,
+                ];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (i, step) in steps.iter().enumerate() {
+                        let now = active && monitor.stage == *step;
+                        let done = monitor.stage > *step || (!active && monitor.stage >= *step);
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        if now || done {
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                4.0,
+                                if now { ACCENT } else { TEXT },
+                            );
+                        } else {
+                            ui.painter().circle_stroke(
+                                dot.center(),
+                                3.5,
+                                egui::Stroke::new(1.0_f32, TEXT_2),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(step.label())
+                                .size(12.0)
+                                .color(if now || done { TEXT } else { TEXT_2 }),
+                        );
+                        if i + 1 < steps.len() {
+                            ui.add_space(8.0);
+                        }
+                    }
+                });
+            }
+            if let Some((done, total)) = monitor.precompile
+                && total > 0
+                && monitor.stage <= Stage::Loading
+            {
+                ui.add_space(4.0);
+                theme::progress(ui, done as f32 / total as f32);
+                ui.label(
+                    RichText::new(format!("Shaders {done} of {total} ready"))
+                        .size(12.0)
+                        .color(TEXT_2),
+                );
+            }
+            if let Some(fps) = monitor.fps
+                && monitor.stage >= Stage::Menus
+            {
+                ui.label(RichText::new(format!("{fps:.1} fps")).color(TEXT));
+            }
+            // (While it runs, error lines in the log are usually harmless.)
+            if !active && let Some(error) = &monitor.last_error {
+                ui.label(RichText::new(error).size(12.0).color(ERROR));
+            }
+            let log = launch::resolve_path(&self.file, &self.settings.paths.log_file);
+            if theme::button(
+                ui,
                 log.as_deref().is_some_and(Path::is_file),
-                Button::new("Open run log"),
+                "Open run log",
             )
             .clicked()
-            && let Some(log) = log
-            && let Err(error) = platform::open_log(&log)
-        {
-            self.notice = Some((RED, error));
-        }
+                && let Some(log) = log
+            {
+                let _ = platform::open_log(&log);
+            }
+        });
     }
 }
 
 impl eframe::App for Launcher {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_child(ctx);
-        let files_ready = self.has_file(&self.settings.paths.victory_exe)
-            && self.has_file(&self.settings.paths.game_exe);
+        if self.autostart {
+            self.autostart = false;
+            if let Err(error) = self.play(ctx) {
+                self.notice = Some((ERROR, error));
+            }
+        }
 
         egui::SidePanel::left("navigation")
-            .exact_width(184.0)
+            .exact_width(236.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(RAIL)
-                    .inner_margin(egui::Margin::symmetric(15, 21)),
+                    .inner_margin(egui::Margin::symmetric(12, 18)),
             )
             .show(ctx, |ui| self.nav(ui));
-
-        egui::TopBottomPanel::bottom("launch-actions")
-            .frame(
-                egui::Frame::new()
-                    .fill(RAIL)
-                    .inner_margin(egui::Margin::symmetric(22, 12)),
-            )
-            .show(ctx, |ui| {
-                if let Err(error) = self.footer(ui, ctx, files_ready) {
-                    self.notice = Some((RED, error));
-                }
-            });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS))
@@ -390,16 +571,30 @@ impl eframe::App for Launcher {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(28, 21))
+                            .inner_margin(egui::Margin {
+                                left: 36,
+                                right: 36,
+                                top: 32,
+                                bottom: 32,
+                            })
                             .show(ui, |ui| {
-                                ui.set_max_width(790.0);
-                                if let Some((color, message)) = &self.notice {
-                                    ui.colored_label(*color, message);
-                                    ui.add_space(9.0);
+                                ui.set_max_width(880.0);
+                                if let Some((color, message)) = self.notice.clone()
+                                    && theme::info_bar(ui, color, &message)
+                                {
+                                    self.notice = None;
                                 }
                                 let before = self.settings.clone();
+                                if self.page == Page::Overview {
+                                    self.home(ui, ctx);
+                                } else {
+                                    let title = self.page.label();
+                                    theme::page_header(ui, title, |ui| {
+                                        self.play_button(ui, ctx, vec2(120.0, 36.0))
+                                    });
+                                }
                                 match self.page {
-                                    Page::Overview => self.overview(ui, files_ready),
+                                    Page::Overview => {}
                                     Page::Graphics => {
                                         let streamline = launch::streamline_available(
                                             &self.settings,
@@ -412,7 +607,7 @@ impl eframe::App for Launcher {
                                         if let Err(error) =
                                             views::files(ui, &mut self.settings, &self.file, frame)
                                         {
-                                            self.notice = Some((RED, error));
+                                            self.notice = Some((ERROR, error));
                                         }
                                     }
                                     Page::Advanced => {
@@ -421,41 +616,40 @@ impl eframe::App for Launcher {
                                             &mut self.settings,
                                             &mut self.extra_key,
                                         );
-                                        if self.settings != before {
-                                            self.settings.profile = "Custom settings".into();
-                                        }
-                                        ui.add_space(14.0);
-                                        theme::section(ui, "Settings file");
-                                        ui.label(
-                                            RichText::new(self.file.display().to_string())
-                                                .monospace()
-                                                .color(MUTED),
-                                        );
-                                        let label = if self.dirty() && self.saved.is_some() {
-                                            "Discard edits and reload"
-                                        } else {
-                                            "Reload from disk"
-                                        };
-                                        if ui.button(label).clicked() {
-                                            self.reload();
-                                        }
+                                        theme::group(ui, "Settings file");
+                                        theme::card(ui, None, |ui| {
+                                            ui.label(
+                                                RichText::new(self.file.display().to_string())
+                                                    .monospace()
+                                                    .color(TEXT_2),
+                                            );
+                                            if theme::button(ui, true, "Reload from disk").clicked()
+                                            {
+                                                self.reload();
+                                            }
+                                        });
                                     }
                                 }
-                                if matches!(self.page, Page::Graphics | Page::Performance)
-                                    && self.settings != before
+                                if matches!(
+                                    self.page,
+                                    Page::Graphics | Page::Performance | Page::Advanced
+                                ) && self.settings != before
                                 {
                                     self.settings.profile = "Custom settings".into();
                                 }
                             });
                     });
             });
-    }
-}
 
-fn detail(ui: &mut Ui, name: &str, value: &str) {
-    ui.label(RichText::new(name).size(13.0).color(MUTED));
-    ui.label(RichText::new(value).strong().color(TEXT));
-    ui.add_space(7.0);
+        // Changes save as they happen (not in the middle of a drag).
+        if self.saved.is_some()
+            && self.dirty()
+            && !ctx.input(|i| i.pointer.any_down())
+            && let Err(error) = self.save()
+        {
+            self.notice = Some((ERROR, error));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -465,10 +659,12 @@ mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Shape};
 
     #[test]
-    fn graphics_edits_can_be_saved_from_the_launcher() {
+    fn graphics_edits_and_dlss_45_dynamic_save_from_the_launcher() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("launcher-settings.toml");
-        Settings::default().save(&file).unwrap();
+        let mut settings = Settings::default();
+        settings.upscaling.set_frame_gen_mode(FrameGenMode::Off);
+        settings.save(&file).unwrap();
         let mut app = Launcher::new(file.clone());
         let context = egui::Context::default();
         theme::install(&context);
@@ -477,7 +673,7 @@ mod tests {
             let input = RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
-                    egui::vec2(740.0, 540.0),
+                    egui::vec2(1180.0, 820.0),
                 )),
                 events,
                 ..Default::default()
@@ -487,10 +683,16 @@ mod tests {
 
         let first = draw(Vec::new());
         let graphics = click_text(&mut draw, first, "Graphics");
-        let _ = click_text(&mut draw, graphics, "Start in borderless fullscreen");
-        let edited = draw(Vec::new());
-        let _ = click_text(&mut draw, edited, "Save settings");
-        assert!(!Settings::load(&file).unwrap().display.fullscreen);
+        let edited = click_text(&mut draw, graphics, "Borderless fullscreen");
+        let _ = click_text(&mut draw, edited, "DLSS 4.5 Dynamic");
+        let _ = draw(Vec::new());
+        let saved = Settings::load(&file).unwrap();
+        assert!(!saved.display.fullscreen);
+        assert_eq!(
+            saved.upscaling.frame_gen_mode(),
+            FrameGenMode::Dlss45Dynamic
+        );
+        assert_eq!(saved.env()["VICTORY_DLSS_FG_DYNAMIC"], "1");
     }
 
     fn click_text(

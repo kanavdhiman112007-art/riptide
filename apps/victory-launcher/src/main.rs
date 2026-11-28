@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod monitor;
+#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod theme;
@@ -21,25 +23,34 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use eframe::egui;
 
+    const USAGE: &str = "Usage: riptide-launcher [--settings FILE] [--play] [--page NAME]";
+    let mut settings = victory_settings::default_file();
+    let mut play = false;
+    let mut page = String::new();
     let mut args = std::env::args_os().skip(1);
-    let settings = match args.next() {
-        None => victory_settings::default_file(),
-        Some(flag) if flag == "--settings" => {
+    while let Some(arg) = args.next() {
+        if arg == "--settings" {
             let path = args
                 .next()
                 .ok_or("Provide a settings file after --settings.")?;
-            std::path::absolute(path)?
+            settings = std::path::absolute(path)?;
+        } else if arg == "--play" {
+            play = true;
+        } else if arg == "--page" {
+            page = args
+                .next()
+                .and_then(|p| p.into_string().ok())
+                .ok_or("Provide a page name after --page.")?;
+        } else {
+            return Err(USAGE.into());
         }
-        _ => return Err("Usage: riptide-launcher [--settings FILE]".into()),
-    };
-    if args.next().is_some() {
-        return Err("Usage: riptide-launcher [--settings FILE]".into());
     }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1080.0, 740.0])
-            .with_min_inner_size([740.0, 540.0]),
+            .with_inner_size([1180.0, 820.0])
+            .with_min_inner_size([960.0, 640.0])
+            .with_icon(theme::window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -47,7 +58,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |cc| {
             theme::install(&cc.egui_ctx);
-            Ok(Box::new(app::Launcher::new(settings)))
+            let launcher = app::Launcher::new(settings).on_page(&page);
+            Ok(Box::new(if play {
+                launcher.play_on_start()
+            } else {
+                launcher
+            }))
         }),
     )?;
     Ok(())

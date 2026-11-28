@@ -1,237 +1,291 @@
 use std::path::Path;
 
-use eframe::egui::{self, ComboBox, DragValue, Grid, RichText, TextEdit, Ui};
-use victory_settings::{Console, Dlss, FrameGen, Pacing, Settings, is_override_key, launch};
+use eframe::egui::{self, ComboBox, DragValue, RichText, TextEdit, Ui};
+use victory_settings::{
+    Console, Dlss, FrameGen, FrameGenMode, Pacing, Settings, is_override_key, launch,
+};
 
 use crate::platform::{self, Picker};
-use crate::theme::{self, AMBER, MUTED};
+use crate::theme::{self, ACCENT, ERROR, SUCCESS, TEXT, TEXT_2, WARNING};
 
 pub fn graphics(ui: &mut Ui, settings: &mut Settings, streamline: bool) {
-    theme::heading(
-        ui,
-        "Graphics",
-        "Choose the console profile, upscaling and lighting.",
-    );
-    theme::section(ui, "Display");
+    theme::group(ui, "Display");
     let display = &mut settings.display;
-    Grid::new("display").min_col_width(192.0).show(ui, |ui| {
-        choice(
-            ui,
-            "Console profile",
-            &mut display.console,
-            &[Console::SeriesS, Console::SeriesX],
-            console_label,
-        );
-    });
-    ui.checkbox(&mut display.fullscreen, "Start in borderless fullscreen");
-    ui.checkbox(&mut display.fps_counter, "Show FPS and video memory");
+    theme::setting(
+        ui,
+        "Console profile",
+        "Series S is lighter and is what this build is tuned for.",
+        |ui| {
+            theme::selector(
+                ui,
+                &mut display.console,
+                &[Console::SeriesS, Console::SeriesX],
+                console_label,
+            );
+        },
+    );
+    theme::toggle(
+        ui,
+        "Borderless fullscreen",
+        "F11 or Alt+Enter switches while playing.",
+        &mut display.fullscreen,
+    );
+    theme::toggle(
+        ui,
+        "Performance overlay",
+        "Frame rate, latency and video memory in the corner.",
+        &mut display.fps_counter,
+    );
 
-    ui.add_space(18.0);
-    theme::section(ui, "NVIDIA DLSS");
+    theme::group(ui, "NVIDIA DLSS");
     let upscaling = &mut settings.upscaling;
-    Grid::new("upscaling").min_col_width(192.0).show(ui, |ui| {
-        choice(
-            ui,
-            "Super resolution",
-            &mut upscaling.dlss,
-            &Dlss::ALL,
-            Dlss::label,
-        );
-    });
-    if upscaling.dlss != Dlss::Off {
-        if !streamline {
-            ui.colored_label(
-                AMBER,
-                "Choose a Streamline folder under Game files to enable DLSS.",
-            );
-        }
-        Grid::new("frame-generation")
-            .min_col_width(192.0)
-            .show(ui, |ui| {
-                choice(
-                    ui,
-                    "Frame generation",
-                    &mut upscaling.frame_gen,
-                    &FrameGen::ALL,
-                    FrameGen::label,
-                );
-                if upscaling.frame_gen != FrameGen::Off {
-                    number(
-                        ui,
-                        "Target display FPS",
-                        &mut upscaling.fg_target_fps,
-                        0..=480,
-                        "",
-                        "Use 0 for the runtime default.",
-                    );
-                }
-            });
-        if upscaling.frame_gen != FrameGen::Off {
-            ui.checkbox(
-                &mut upscaling.fg_dynamic,
-                "Let the driver adjust the multiplier",
+    theme::setting(
+        ui,
+        "Super Resolution",
+        "Renders at a lower resolution and upscales with DLSS.",
+        |ui| {
+            combo(ui, "dlss", &mut upscaling.dlss, &Dlss::ALL, Dlss::label);
+        },
+    );
+    let current = upscaling.frame_gen_mode();
+    let mut mode = current;
+    theme::setting(
+        ui,
+        "Frame generation",
+        "Generated frames between real ones. Faces can render too bright with it on.",
+        |ui| {
+            theme::selector(ui, &mut mode, &FrameGenMode::ALL, FrameGenMode::label);
+        },
+    );
+    if mode != current {
+        upscaling.set_frame_gen_mode(mode);
+    }
+    if mode != FrameGenMode::Off {
+        let (title, detail) = if mode == FrameGenMode::Fixed {
+            ("Multiplier", "Frames shown for each real frame.")
+        } else {
+            (
+                "Maximum multiplier",
+                "The most frames shown for each real frame.",
             )
-            .on_hover_text(
-                "Uses dynamic frame generation on supported GPUs with Streamline 2.14 or later.",
+        };
+        theme::setting(ui, title, detail, |ui| {
+            theme::selector(
+                ui,
+                &mut upscaling.frame_gen,
+                &FrameGen::MULTIPLIERS,
+                FrameGen::label,
             );
-            ui.checkbox(
-                &mut upscaling.hudless,
-                "Keep the HUD sharp in generated frames",
-            );
+        });
+        match mode {
+            FrameGenMode::Dlss45Dynamic => {
+                theme::setting(
+                    ui,
+                    "Target frame rate",
+                    "0 targets your display's refresh rate. The NVIDIA driver picks the multiplier.",
+                    |ui| {
+                        ui.add(
+                            DragValue::new(&mut upscaling.fg_target_fps)
+                                .range(0..=480)
+                                .suffix(" fps"),
+                        );
+                    },
+                );
+            }
+            FrameGenMode::Adaptive => {
+                theme::setting(
+                    ui,
+                    "Target frame rate",
+                    "Riptide moves the multiplier toward this rate.",
+                    |ui| {
+                        ui.add(
+                            DragValue::new(&mut upscaling.fg_target_fps)
+                                .range(1..=480)
+                                .suffix(" fps"),
+                        );
+                    },
+                );
+            }
+            _ => {}
         }
+        theme::toggle(
+            ui,
+            "Sharp HUD in generated frames",
+            "Generates frames from the picture without the HUD.",
+            &mut upscaling.hudless,
+        );
+    }
+    if settings.upscaling.dlss != Dlss::Off && !streamline {
+        note(
+            ui,
+            WARNING,
+            "DLSS needs NVIDIA Streamline. Choose its folder under Game files.",
+        );
+    }
+    if settings.upscaling.frame_gen_mode() == FrameGenMode::Dlss45Dynamic {
+        note(
+            ui,
+            TEXT_2,
+            "DLSS 4.5 Dynamic needs Streamline 2.14 or later and a GeForce RTX 50 series card.",
+        );
     }
 
-    ui.add_space(18.0);
-    theme::section(ui, "Lighting");
-    ui.checkbox(
+    theme::group(ui, "Lighting");
+    theme::toggle(
+        ui,
+        "Ray-traced indirect lighting",
+        "The game's own ray tracing. Much slower on PC.",
         &mut settings.visuals.ray_tracing,
-        "Build ray-traced indirect lighting",
-    )
-    .on_hover_text("Enables the title's BVH builder. This adds significant rendering work.");
-    ui.add(
-        egui::Slider::new(&mut settings.visuals.ambient, 0.0..=2.0)
-            .step_by(0.05)
-            .text("Ambient light"),
+    );
+    theme::setting(
+        ui,
+        "Ambient light",
+        "Brightness of indirect light. 0.80 is the tested value.",
+        |ui| {
+            ui.add(
+                egui::Slider::new(&mut settings.visuals.ambient, 0.0..=2.0)
+                    .step_by(0.05)
+                    .fixed_decimals(2),
+            );
+        },
     );
 }
 
 pub fn performance(ui: &mut Ui, settings: &mut Settings) {
-    theme::heading(
+    theme::group(ui, "Game and startup");
+    let p = &mut settings.performance;
+    theme::setting(
         ui,
-        "Performance",
-        "Adjust frame pacing, worker counts and video memory.",
+        "Frame rate cap",
+        "The game's own 30 fps, or its 40 fps console mode.",
+        |ui| {
+            combo(ui, "pacing", &mut p.pacing, &Pacing::ALL, Pacing::label);
+        },
     );
-    theme::section(ui, "Game and startup");
-    let performance = &mut settings.performance;
-    Grid::new("pacing").min_col_width(192.0).show(ui, |ui| {
-        choice(
-            ui,
-            "Frame pacing",
-            &mut performance.pacing,
-            &Pacing::ALL,
-            Pacing::label,
-        );
-    });
-    ui.checkbox(&mut performance.run_ahead, "Allow one frame of run-ahead")
-        .on_hover_text(
-            "Lets the game start the next frame earlier and may add a frame of input latency.",
-        );
-    ui.checkbox(
-        &mut performance.precompile,
-        "Precompile shaders and pipelines on launch",
+    theme::toggle(
+        ui,
+        "Run ahead one frame",
+        "About 4% more frames, one frame more input delay.",
+        &mut p.run_ahead,
     );
-    ui.checkbox(
-        &mut performance.own_core,
-        "Reserve a CPU core for GPU submission",
+    theme::toggle(
+        ui,
+        "Compile shaders before starting",
+        "Fewer stutters in game. The first start takes several minutes.",
+        &mut p.precompile,
     );
-    ui.checkbox(
-        &mut performance.high_priority,
-        "Run the game at high Windows priority",
+    theme::toggle(
+        ui,
+        "Dedicated core for GPU work",
+        "Keeps other work off the thread every frame waits for.",
+        &mut p.own_core,
+    );
+    theme::toggle(
+        ui,
+        "High priority",
+        "Windows favours the game over programs in the background.",
+        &mut p.high_priority,
     );
 
-    ui.add_space(18.0);
-    theme::section(ui, "CPU workers");
-    Grid::new("workers").min_col_width(192.0).show(ui, |ui| {
+    theme::group(ui, "CPU threads");
+    number(
+        ui,
+        "Command lists",
+        "Translate the game's GPU commands.",
+        &mut p.list_threads,
+        1..=32,
+        "",
+    );
+    number(
+        ui,
+        "Memory updates",
+        "Refresh copies of game memory.",
+        &mut p.update_threads,
+        1..=16,
+        "",
+    );
+    number(
+        ui,
+        "Copy-back",
+        "Return GPU results to game memory.",
+        &mut p.land_threads,
+        1..=16,
+        "",
+    );
+    number(
+        ui,
+        "Pipelines in game",
+        "Build new GPU pipelines while you play.",
+        &mut p.pipeline_workers,
+        1..=64,
+        "",
+    );
+    if p.precompile {
         number(
             ui,
-            "Command lists",
-            &mut performance.list_threads,
-            1..=32,
-            "",
-            "Translate GPU command lists.",
-        );
-        number(
-            ui,
-            "Memory updates",
-            &mut performance.update_threads,
-            1..=16,
-            "",
-            "Refresh copies of game memory.",
-        );
-        number(
-            ui,
-            "Copy-back",
-            &mut performance.land_threads,
-            1..=16,
-            "",
-            "Return GPU writes to game memory.",
-        );
-        number(
-            ui,
-            "Pipeline compilation",
-            &mut performance.pipeline_workers,
+            "Pipelines at startup",
+            "Used by the startup compile.",
+            &mut p.precompile_workers,
             1..=64,
             "",
-            "Build GPU pipelines while playing.",
         );
-        if performance.precompile {
-            number(
-                ui,
-                "Startup compilation",
-                &mut performance.precompile_workers,
-                1..=64,
-                "",
-                "Build pipelines before the game starts.",
-            );
-        }
-    });
+    }
 
-    ui.add_space(18.0);
-    theme::section(ui, "Video memory");
-    let memory = &mut settings.memory;
-    Grid::new("memory").min_col_width(192.0).show(ui, |ui| {
-        number(
-            ui,
-            "Dedicated reservation",
-            &mut memory.vram_reserve_pct,
-            0..=100,
-            "%",
-            "Use 0 to disable the Windows VRAM reservation.",
-        );
-        number(
-            ui,
-            "Texture budget",
-            &mut memory.texture_room_pct,
-            50..=97,
-            "%",
-            "Share of the card's budget that textures may use.",
-        );
-        number(
-            ui,
-            "Buffer cache",
-            &mut memory.card_buffers_mb,
-            0..=16_384,
-            " MiB",
-            "Video memory reserved for copies of game buffers.",
-        );
-        number(
-            ui,
-            "Address windows",
-            &mut memory.card_windows_mb,
-            0..=16_384,
-            " MiB",
-            "Video memory for windows onto game memory.",
-        );
-        number(
-            ui,
-            "Render target headroom",
-            &mut memory.room_for_targets_mb,
-            0..=16_384,
-            " MiB",
-            "Video memory kept available for render targets.",
-        );
-        number(
-            ui,
-            "Streamed texture cap",
-            &mut memory.texture_max_side,
-            0..=16_384,
-            " px",
-            "Maximum texture side. Use 0 for full resolution.",
-        );
-    });
-    ui.checkbox(
-        &mut memory.wait_resident,
-        "Wait for new card buffers to become resident",
+    theme::group(ui, "Video memory");
+    let m = &mut settings.memory;
+    number(
+        ui,
+        "Reservation",
+        "Share of the card reserved for the game. 0 turns it off.",
+        &mut m.vram_reserve_pct,
+        0..=100,
+        " %",
+    );
+    number(
+        ui,
+        "Texture budget",
+        "Share of the card's budget textures may use.",
+        &mut m.texture_room_pct,
+        50..=97,
+        " %",
+    );
+    number(
+        ui,
+        "Buffer cache",
+        "Video memory for copies of game buffers.",
+        &mut m.card_buffers_mb,
+        0..=16_384,
+        " MB",
+    );
+    number(
+        ui,
+        "Address windows",
+        "Video memory for windows onto game memory.",
+        &mut m.card_windows_mb,
+        0..=16_384,
+        " MB",
+    );
+    number(
+        ui,
+        "Render target headroom",
+        "Kept free for render targets.",
+        &mut m.room_for_targets_mb,
+        0..=16_384,
+        " MB",
+    );
+    number(
+        ui,
+        "Texture size cap",
+        "0 keeps full resolution. Lower saves video memory and costs sharpness.",
+        &mut m.texture_max_side,
+        0..=16_384,
+        " px",
+    );
+    theme::toggle(
+        ui,
+        "Wait for new buffers",
+        "Safer on cards that are short of video memory.",
+        &mut m.wait_resident,
     );
 }
 
@@ -241,13 +295,9 @@ pub fn files(
     file: &Path,
     frame: &eframe::Frame,
 ) -> Result<(), String> {
-    theme::heading(
-        ui,
-        "Game files",
-        "Choose the runtime and the executable from your own game dump.",
-    );
     let paths = &mut settings.paths;
-    path_field(
+    theme::group(ui, "Required");
+    path(
         ui,
         frame,
         file,
@@ -256,18 +306,17 @@ pub fn files(
         &mut paths.victory_exe,
         Some(Picker::Executable),
     )?;
-    path_field(
+    path(
         ui,
         frame,
         file,
         "Game executable",
-        "Choose your game's .exe",
+        "Your game's .exe",
         &mut paths.game_exe,
         Some(Picker::Executable),
     )?;
-    ui.add_space(10.0);
-    theme::section(ui, "Optional locations");
-    path_field(
+    theme::group(ui, "Optional");
+    path(
         ui,
         frame,
         file,
@@ -276,25 +325,25 @@ pub fn files(
         &mut paths.config,
         Some(Picker::Config),
     )?;
-    path_field(
+    path(
         ui,
         frame,
         file,
-        "Shader and pipeline cache",
-        "Use the runtime's cache location",
+        "Shader cache",
+        "The runtime's cache folder",
         &mut paths.cache_dir,
         Some(Picker::Folder),
     )?;
-    path_field(
+    path(
         ui,
         frame,
         file,
-        "Saved game data",
-        "Use the runtime's save location",
+        "Saved games",
+        "The runtime's save folder",
         &mut paths.data_dir,
         Some(Picker::Folder),
     )?;
-    path_field(
+    path(
         ui,
         frame,
         file,
@@ -303,7 +352,7 @@ pub fn files(
         &mut paths.streamline_dir,
         Some(Picker::Folder),
     )?;
-    path_field(
+    path(
         ui,
         frame,
         file,
@@ -316,151 +365,164 @@ pub fn files(
 }
 
 pub fn advanced(ui: &mut Ui, settings: &mut Settings, new_key: &mut String) {
-    theme::heading(
+    theme::group(ui, "Launcher");
+    theme::toggle(
         ui,
-        "Advanced",
-        "Manage launch behavior and override individual runtime switches.",
-    );
-    theme::section(ui, "Launcher behavior");
-    ui.checkbox(
+        "Show the game's console window",
+        "Off: output goes to the run log and this window shows progress.",
         &mut settings.launch.show_console,
-        "Send runtime output to a visible console",
-    )
-    .on_hover_text("With this off, output goes to the run log selected under Game files.");
-    ui.checkbox(
-        &mut settings.launch.close_on_launch,
-        "Close this window after launching",
     );
-
-    ui.add_space(18.0);
-    theme::section(ui, "Shader options");
-    ui.checkbox(
-        &mut settings.visuals.water_tiles_fix,
-        "Use the water tile allocation fix",
-    );
-    ui.checkbox(
-        &mut settings.visuals.water_edges_fix,
-        "Use the water edge fix",
-    );
-    ui.checkbox(
-        &mut settings.upscaling.reflex_sleep,
-        "Enable NVIDIA Reflex sleep",
-    );
-    text_field(ui, "DLSS model preset", &mut settings.upscaling.preset, "j");
-    text_field(
+    theme::toggle(
         ui,
-        "Wave64 shader allowlist",
-        &mut settings.visuals.wave_wide_only,
-        "Comma-separated shader IDs",
+        "Close the launcher after starting",
+        "",
+        &mut settings.launch.close_on_launch,
     );
 
-    ui.add_space(18.0);
-    theme::section(ui, "Environment overrides");
-    ui.label(
-        RichText::new(
-            "Overrides take precedence over the controls above. An empty value clears the switch.",
-        )
-        .color(MUTED),
+    theme::group(ui, "Shader options");
+    theme::toggle(
+        ui,
+        "Water tile fix",
+        "No dark patches on open water.",
+        &mut settings.visuals.water_tiles_fix,
     );
-    let mut removed = None;
-    for (key, value) in &mut settings.extra {
-        ui.push_id(key.as_str(), |ui| {
-            let label = ui.label(RichText::new(key.as_str()).monospace());
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 95.0).max(100.0);
-                ui.add(
-                    TextEdit::singleline(value)
-                        .desired_width(width)
-                        .hint_text("Unset"),
-                )
-                .labelled_by(label.id);
-                if ui.button("Remove").clicked() {
-                    removed = Some(key.clone());
-                }
-            });
-        });
-    }
-    if let Some(key) = removed {
-        settings.extra.remove(&key);
-    }
-    ui.horizontal(|ui| {
-        let field = ui.add(
-            TextEdit::singleline(new_key)
-                .desired_width(255.0)
-                .hint_text("VICTORY_VARIABLE"),
+    theme::toggle(
+        ui,
+        "Water edge fix",
+        "No dark blocks where water meets people, boats and trees.",
+        &mut settings.visuals.water_edges_fix,
+    );
+    theme::toggle(
+        ui,
+        "NVIDIA Reflex sleep",
+        "Lower latency. Can cost frame rate with this runtime.",
+        &mut settings.upscaling.reflex_sleep,
+    );
+    theme::setting(
+        ui,
+        "DLSS model preset",
+        "j is the transformer model.",
+        |ui| {
+            ui.add(
+                TextEdit::singleline(&mut settings.upscaling.preset)
+                    .hint_text("j")
+                    .desired_width(60.0),
+            );
+        },
+    );
+    theme::setting(
+        ui,
+        "Wave64 shader list",
+        "Shader IDs that run in their 64-lane form.",
+        |ui| {
+            ui.add(
+                TextEdit::singleline(&mut settings.visuals.wave_wide_only)
+                    .hint_text("Comma-separated IDs")
+                    .desired_width(240.0),
+            );
+        },
+    );
+
+    theme::group(ui, "Environment overrides");
+    theme::card(ui, None, |ui| {
+        ui.label(
+            RichText::new(
+                "Overrides win over every setting above. An empty value clears the switch.",
+            )
+            .size(12.0)
+            .color(TEXT_2),
         );
-        let key = new_key.trim().to_ascii_uppercase();
-        let valid = is_override_key(&key)
-            && !settings
-                .extra
-                .keys()
-                .any(|existing| existing.eq_ignore_ascii_case(&key));
-        let submit = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if ui
-            .add_enabled(valid, egui::Button::new("Add override"))
-            .clicked()
-            || (valid && submit)
-        {
-            settings.extra.insert(key, String::new());
-            new_key.clear();
+        ui.add_space(6.0);
+        let mut removed = None;
+        for (key, value) in &mut settings.extra {
+            ui.push_id(key.as_str(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(key.as_str()).monospace().color(ACCENT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::button(ui, true, "Remove").clicked() {
+                            removed = Some(key.clone());
+                        }
+                        ui.add(
+                            TextEdit::singleline(value)
+                                .desired_width(200.0)
+                                .hint_text("Unset"),
+                        );
+                    });
+                });
+            });
         }
+        if let Some(key) = removed {
+            settings.extra.remove(&key);
+        }
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                TextEdit::singleline(new_key)
+                    .desired_width(260.0)
+                    .hint_text("VICTORY_VARIABLE"),
+            );
+            let key = new_key.trim().to_ascii_uppercase();
+            let valid = is_override_key(&key)
+                && !settings
+                    .extra
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&key));
+            let submit =
+                field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if theme::button(ui, valid, "Add override").clicked() || (valid && submit) {
+                settings.extra.insert(key, String::new());
+                new_key.clear();
+            }
+        });
     });
 }
 
 pub fn console_label(console: Console) -> &'static str {
     match console {
-        Console::SeriesS => "Xbox Series S",
-        Console::SeriesX => "Xbox Series X",
+        Console::SeriesS => "Series S",
+        Console::SeriesX => "Series X",
     }
 }
 
-fn choice<T: Copy + PartialEq>(
+fn note(ui: &mut Ui, color: egui::Color32, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).size(12.0).color(color));
+    ui.add_space(4.0);
+}
+
+fn combo<T: Copy + PartialEq>(
     ui: &mut Ui,
-    name: &str,
+    id: &str,
     value: &mut T,
     options: &[T],
     name_of: fn(T) -> &'static str,
 ) {
-    let label = ui.label(name);
-    ComboBox::from_id_salt(name)
-        .width(192.0)
+    ComboBox::from_id_salt(id)
+        .width(240.0)
         .selected_text(name_of(*value))
         .show_ui(ui, |ui| {
             for option in options {
                 ui.selectable_value(value, *option, name_of(*option));
             }
-        })
-        .response
-        .labelled_by(label.id);
-    ui.end_row();
+        });
 }
 
 fn number(
     ui: &mut Ui,
-    name: &str,
+    title: &str,
+    detail: &str,
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     suffix: &str,
-    hint: &str,
 ) {
-    let label = ui.label(name).on_hover_text(hint);
-    ui.add(DragValue::new(value).range(range).suffix(suffix))
-        .labelled_by(label.id)
-        .on_hover_text(hint);
-    ui.end_row();
+    theme::setting(ui, title, detail, |ui| {
+        ui.add_sized(
+            [110.0, 30.0],
+            DragValue::new(value).range(range).suffix(suffix),
+        );
+    });
 }
 
-fn text_field(ui: &mut Ui, name: &str, value: &mut String, hint: &str) {
-    let label = ui.label(name);
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(f32::INFINITY),
-    )
-    .labelled_by(label.id);
-}
-
-fn path_field(
+fn path(
     ui: &mut Ui,
     frame: &eframe::Frame,
     file: &Path,
@@ -469,29 +531,40 @@ fn path_field(
     value: &mut String,
     browse: Option<Picker>,
 ) -> Result<(), String> {
-    let label = ui.label(name);
-    ui.horizontal(|ui| -> Result<(), String> {
-        let width = if browse.is_some() {
-            (ui.available_width() - 102.0).max(100.0)
-        } else {
-            ui.available_width()
-        };
-        ui.add(
-            TextEdit::singleline(value)
-                .hint_text(hint)
-                .desired_width(width),
-        )
-        .labelled_by(label.id);
-        if let Some(kind) = browse
-            && ui.button("Browse…").clicked()
-            && let Some(path) =
-                platform::pick(frame, kind, launch::resolve_path(file, value).as_deref())?
-        {
-            *value = path;
-        }
-        Ok(())
+    let exists = launch::resolve_path(file, value).is_some_and(|p| p.exists());
+    theme::card(ui, None, |ui| -> Result<(), String> {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).color(TEXT));
+            if !value.trim().is_empty() {
+                let (mark, color) = if exists {
+                    ("Found", SUCCESS)
+                } else {
+                    ("Not found", ERROR)
+                };
+                ui.label(RichText::new(mark).size(12.0).color(color));
+            }
+        });
+        ui.horizontal(|ui| -> Result<(), String> {
+            let width = if browse.is_some() {
+                (ui.available_width() - 92.0).max(100.0)
+            } else {
+                ui.available_width()
+            };
+            ui.add(
+                TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .desired_width(width),
+            );
+            if let Some(kind) = browse
+                && theme::button(ui, true, "Browse…").clicked()
+                && let Some(path) =
+                    platform::pick(frame, kind, launch::resolve_path(file, value).as_deref())?
+            {
+                *value = path;
+            }
+            Ok(())
+        })
+        .inner
     })
-    .inner?;
-    ui.add_space(6.0);
-    Ok(())
+    .0
 }
