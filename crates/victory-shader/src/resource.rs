@@ -1006,6 +1006,31 @@ impl<'a> Tracer<'a> {
             || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
                 |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
             ))
+            || self.joined_high_half(hi) == Some(want)
+    }
+
+    /// What the address half holds when all possible incoming edges agree.
+    fn joined_high_half(&self, term: Term) -> Option<Term> {
+        let Term::Value(v) = term else { return None };
+        let (b, i) = self.phis[v.0 as usize]?;
+        let block = &self.p.blocks[b];
+        let lanes = self.lanes?;
+        if block.preds.iter().any(|&q| self.rpo[q] >= self.rpo[b]) {
+            return None;
+        }
+        let mut incoming = block.phis[i].args.iter().zip(&block.preds)
+            .filter(|&(_, &q)| {
+                let mut known = vec![(lanes.reach[q], true)];
+                if let LaneExit::Branch { when, taken, not_taken } = lanes.exits[q]
+                    && !lanes.wide.contains(&q) && taken != not_taken
+                {
+                    known.push((when, taken == b));
+                }
+                self.meet(lanes, &known)
+            })
+            .map(|(&arg, _)| self.origin(arg));
+        let first = incoming.next()?;
+        incoming.all(|a| a == first).then_some(first)
     }
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
