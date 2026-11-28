@@ -1433,11 +1433,12 @@ fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
             }
         }
         let whole = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten().is_none();
-        let kills: Vec<Reg> = if whole && (sources.is_some() || !matches!(inst.fields, Fields::Valu(_) | Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Image { .. })) {
-            inst.writes.iter().map(|w| w.0).filter(|&r| !exec(r) && !(partial && matches!(r, Reg::V(_)))).collect()
-        } else {
-            Vec::new()
-        };
+        let full_vector_write = whole && !partial
+            && (sources.is_some()
+                || !matches!(inst.fields, Fields::Valu(_) | Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Image { .. }));
+        let kills = inst.writes.iter().map(|w| w.0)
+            .filter(|&r| !exec(r) && (!matches!(r, Reg::V(_)) || full_vector_write))
+            .collect();
         (reads, kills)
     };
     let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); n];
