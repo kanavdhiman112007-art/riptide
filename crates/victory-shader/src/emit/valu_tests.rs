@@ -693,10 +693,33 @@ fn max_and_min_order_negative_zero_below_positive_zero() {
     }
 }
 
-/// The ISA defines `v_med3_f32` over `v_min_f32`/`v_max_f32`, which order -0
-/// below +0 (the same order as [`max_and_min_order_negative_zero_below_positive_zero`]),
-/// so of three zeros the median is the sign two of them share. DXIL's plain
-/// FMin/FMax chain gives either zero.
+#[test]
+fn v_fma_f16_rounds_once_and_preserves_other_half() {
+    let seed = 0xABCD_1234;
+    let cases = [
+        ([0x3E00, 0x6C03, 0x0400, seed], 0x6E05),
+        ([0x3E00, 0x6C01, 0x8400, seed], 0x6E01),
+        ([0x3E00, 0x4000, 0x3C00, seed], 0x4400),
+        ([0x3E00, 0x6C03, 0, seed], 0x6E04),
+        ([0x3E00, 0x6C01, 0, seed], 0x6E02),
+        ([0xBE00, 0x6C03, 0x8400, seed], 0xEE05),
+        ([0x0400, 0x1000, 0, seed], 0),
+        ([0x0400, 0x1000, 1, seed], 2),
+        ([0x7BFF, 0x3C00, 0x4C00, seed], 0x7C00),
+    ];
+    let inputs = cases.map(|(data, _)| data);
+    for high in [false, true] {
+        let mut fma = vop3(0x34B, 0, vgpr(1), vgpr(2), vgpr(3));
+        fma[0] |= u32::from(high) << 14;
+        let shader = build_valu_cs(&[vop1(1, 0, vgpr(4)), fma[0], fma[1]]);
+        run_cases(&shader, &inputs, |backend, i, data, got| {
+            let half = cases[i].1;
+            let expected = if high { (half << 16) | 0x1234 } else { 0xABCD_0000 | half };
+            assert_eq!(got, expected, "{backend}: {data:08x?}, high={high}");
+        });
+    }
+}
+
 #[test]
 fn cube_faces_flush_denormal_coordinates() {
     let xyz = [
@@ -718,6 +741,10 @@ fn cube_faces_flush_denormal_coordinates() {
     }
 }
 
+/// The ISA defines `v_med3_f32` over `v_min_f32`/`v_max_f32`, which order -0
+/// below +0 (the same order as [`max_and_min_order_negative_zero_below_positive_zero`]),
+/// so of three zeros the median is the sign two of them share. DXIL's plain
+/// FMin/FMax chain gives either zero.
 #[test]
 fn med3_orders_negative_zero_below_positive_zero() {
     let (pz, nz) = (0_u32, 0x8000_0000_u32);
