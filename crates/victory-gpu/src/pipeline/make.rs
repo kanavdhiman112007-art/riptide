@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Whether a draw or dispatch asked for it (or it is a scene input):
+    /// [`asked_raised`].
+    asked: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -141,6 +144,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            asked: AtomicBool::new(false),
         }
     }
 
@@ -560,6 +564,9 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    if priority == REQUESTED {
+        p.asked.store(true, Ordering::Relaxed);
+    }
     if p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -582,6 +589,24 @@ fn start(p: &Arc<Pending>, priority: u8) {
 
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
+
+/// Whether, in the world, a worker makes a pipeline that a draw or dispatch
+/// asked for (or a scene input) at normal priority, and goes back to its own
+/// after it (`VICTORY_PIPELINE_ASKED_NORMAL=0`: at its own, as before). The
+/// others, made ahead of any draw, stay at the lowest.
+///
+/// In the world the workers run below the title's threads, and the threads
+/// that prepare submissions run above them (`VICTORY_SEND_THREAD`,
+/// `VICTORY_HELPER_PRIORITY`): with the processor busy, a pipeline a draw
+/// waits for (a pass over the screen, a scene input: up to the whole budget
+/// of a frame) or drops its draws for (the others) can stand for seconds,
+/// until the system lifts a starved thread. Made at normal priority it takes
+/// its turn among the title's threads; at most [`gameplay_worker_cap`]
+/// workers make pipelines in the world, so the title keeps the rest.
+fn asked_raised() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_ASKED_NORMAL").is_none_or(|v| v != "0"))
+}
 
 /// Minimum queue depth that activates normal-priority burst compilation so a
 /// cold shader/pipeline batch cannot be starved by title loading threads.
@@ -698,7 +723,19 @@ fn workers() -> bool {
                                     cur_prio = want;
                                 }
                             }
+                            // A pipeline asked for in the world: at normal
+                            // priority while it is made ([`asked_raised`]).
+                            let raised = cur_prio < THREAD_PRIORITY_NORMAL.0
+                                && asked_raised()
+                                && in_gameplay()
+                                && p.asked.load(Ordering::Relaxed);
+                            if raised {
+                                set_priority(THREAD_PRIORITY_NORMAL.0);
+                            }
                             p.make();
+                            if raised {
+                                set_priority(cur_prio);
+                            }
                             if !screens_only || p.was_slow.load(Ordering::Relaxed) {
                                 let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                                 if !screens_only {

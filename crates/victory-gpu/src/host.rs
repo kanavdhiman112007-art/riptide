@@ -38,7 +38,10 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    /// The queue everything of ours goes to, reached only through
+    /// [`Host::queue`] and the sending thread ([`sender`]), which keep the
+    /// order of what goes to it.
+    sender: sender::Sender,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -1338,7 +1341,7 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
-            queue,
+            sender: sender::Sender::new(queue),
             fence,
             submitted: Mutex::new(0),
             event,
@@ -4219,6 +4222,18 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    // What it lands is what the title waits for (its fences, the values the
+    // card writes when it is done), and what the submitting thread then
+    // has to prepare: with `VICTORY_RELAY_PRIORITY=1` it runs at that
+    // thread's priority (above normal) instead of below it. Profile
+    // prof-new (2026-11-30): with the sending thread the submitting thread
+    // stood twice as often with nothing ready to prepare, waiting for the
+    // title, which waited for landings.
+    if crate::switch::on("VICTORY_RELAY_PRIORITY") {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
     let Some(host) = host() else {
         return;
     };
@@ -4371,6 +4386,11 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
+        if census::on() {
+            for (shadow, from, to) in &self.work {
+                census::landed(shadow, false, (to - from) as u64, 1);
+            }
+        }
         for ((_, from, to), written) in self.work.iter().zip(written) {
             COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4466,6 +4486,8 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    census::line(frames);
+    sender::line(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -4512,6 +4534,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod census;
 mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -4519,6 +4542,8 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod sender;
+pub(crate) use sender::as_kind;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -5023,17 +5048,25 @@ impl Host {
         Some(clock)
     }
 
-    /// Lists of ours just went to the queue: the clock's signal goes
-    /// behind them, and an idle stretch of the card, if one was under way,
-    /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    /// What follows lists of ours just put on the queue, whoever put them
+    /// there ([`sender`]): the card kept awake, if asked, and the clock.
+    fn sent_on(&self, queue: &ID3D12CommandQueue) {
+        awake::sent(&self.device);
+        self.card_sent_on(queue);
+    }
+
+    /// Lists of ours just went to `queue`, which the caller holds
+    /// ([`Host::queue`], or the sending thread its own): the clock's signal
+    /// goes behind them, and an idle stretch of the card, if one was under
+    /// way, ends here ([`CARD_CLOCK_US`]).
+    fn card_sent_on(&self, queue: &ID3D12CommandQueue) {
         let Some(clock) = self.card_clock() else {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        let _ = unsafe { queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -5207,7 +5240,7 @@ impl Host {
                         // the copy queue; the sends come from there.
                         if looks.is_none() && upq::on() {
                             let (memory, used) = own.source();
-                            up = upq::send(self, &self.queue, &[(memory, 0, memory, used)], |_, _, _| {});
+                            up = upq::send(self, &self.queue(), &[(memory, 0, memory, used)], |_, _, _| {});
                         }
                         let from = up.as_ref().and_then(upq::Slot::bounce);
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), from);
@@ -5223,7 +5256,7 @@ impl Host {
                                 ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
                             }
                         }
-                        up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
+                        up = upq::send(self, &self.queue(), &ranges, |i, bounce, at| {
                             let (card, offset, _, bytes) = ranges[i];
                             list.CopyBufferRegion(card, offset, bounce, at, bytes);
                         });
@@ -5296,7 +5329,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queue().ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
             };
@@ -5662,11 +5695,16 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
-                let after = *order;
-                drop(order);
-                self.card_sent();
-                self.queue.Signal(&fence, sent)?;
+                // (The queue held for the calls only, not for the wait.)
+                let after = {
+                    let queue = self.queue();
+                    queue.ExecuteCommandLists(&lists);
+                    let after = *order;
+                    drop(order);
+                    self.card_sent_on(&queue);
+                    queue.Signal(&fence, sent)?;
+                    after
+                };
                 meanwhile();
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
@@ -5687,6 +5725,19 @@ impl Host {
             CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
             CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
             CARD_STATS[6].fetch_add(us, Ordering::Relaxed);
+        }
+        if census::on() {
+            // Per copy: the bytes and pieces fetched in this landing.
+            let mut by: Vec<(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
+            for (shadow, lo, hi, _) in &pieces {
+                match by.iter_mut().find(|b| std::sync::Arc::ptr_eq(b.0, shadow)) {
+                    Some(b) => (b.1, b.2) = (b.1 + (hi - lo) as u64, b.2 + 1),
+                    None => by.push((shadow, (hi - lo) as u64, 1)),
+                }
+            }
+            for (shadow, bytes, n) in by {
+                census::landed(shadow, true, bytes, n);
+            }
         }
         let merging = std::time::Instant::now();
         let _merging = crate::timeline::span("landing: merging fetched pieces");
@@ -5971,10 +6022,14 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    self.card_sent();
-                    *submitted += 1;
-                    self.queue.Signal(&self.fence, *submitted)?;
+                    {
+                        // (The queue held for the calls only, not for the wait.)
+                        let queue = self.queue();
+                        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.card_sent_on(&queue);
+                        *submitted += 1;
+                        queue.Signal(&self.fence, *submitted)?;
+                    }
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -6671,23 +6726,14 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
-            awake::sent(&self.device);
+            // The calls, and the fence's signal behind them, go to the queue
+            // from the sending thread with `VICTORY_SEND_THREAD=1` (in the
+            // order of the fence's values: this holds the submission lock),
+            // at once without it ([`sender`]).
+            self.sender.send(self, sender::Lists { lists, cuts, value: *submitted, kind: sender::kind() });
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
             stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
-            }
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -6734,12 +6780,14 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                // (The queue held for the calls only, not for the wait.)
+                let waited = {
+                    let queue = self.queue();
+                    queue.ExecuteCommandLists(group);
+                    self.card_sent_on(&queue);
+                    queue.Signal(&self.fence, *submitted)
+                }
+                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -6765,7 +6813,7 @@ impl Host {
                 let mut noted = 0.0;
                 if let crate::copystat::Timed::Title(run) = _kind {
                     // SAFETY: a plain query.
-                    let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                    let frequency = unsafe { self.queue().GetTimestampFrequency() }.unwrap_or(1);
                     for (ms, op) in runs[run].slowest(frequency, usize::MAX) {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
@@ -6779,7 +6827,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let (true, crate::copystat::Timed::Title(i)) = (timing() && started.elapsed() > std::time::Duration::from_millis(50), _kind) {
                 // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                let frequency = unsafe { self.queue().GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
                 for (ms, op) in runs[i].slowest(frequency, 6) {
@@ -9894,9 +9942,13 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 impl Host {
     /// The queue everything of ours runs on, for a call that must go to it
     /// in order with the lists (`crate::tiles`: a texture's levels are
-    /// given memory ahead of the list that uploads them).
-    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
-        &self.queue
+    /// given memory ahead of the list that uploads them). What was handed to
+    /// the sending thread goes to the queue first, and nothing else goes to
+    /// it while the answer is held ([`sender`]): hold it for the calls only,
+    /// never across a wait for the card, and do not ask again while holding
+    /// it.
+    pub(crate) fn queue(&self) -> sender::Held<'_> {
+        self.sender.held(self)
     }
 
     /// A buffer in the upload heap, mapped for writing.
@@ -10824,6 +10876,11 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            // Everything handed to the sending thread goes to the queue
+            // first: what the swap chain's `Present` puts there (frame
+            // generation, the overlay, the flip) stays behind this frame's
+            // lists ([`sender`]). Not held across `Present`, which can wait.
+            drop(self.queue());
             crate::streamline::before_present_call(sl_token.as_ref());
             let present_flags = if p.allow_tearing {
                 DXGI_PRESENT_ALLOW_TEARING
@@ -10885,7 +10942,7 @@ impl Host {
             };
             let swap_chain = crate::streamline::create_swap_chain(
                 &factory,
-                &self.queue,
+                &self.queue(),
                 hwnd,
                 &desc,
             )?;

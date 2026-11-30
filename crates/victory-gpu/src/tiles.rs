@@ -363,7 +363,7 @@ impl Tiled {
     /// the level would stay empty until the title writes the texture.
     pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
+            Some(host) => self.uploaded_on(&host.queue(), &host.device, texture, held, room),
             None => (false, false),
         }
     }
@@ -398,7 +398,7 @@ impl Tiled {
     /// hold what their last owner left.
     pub(crate) fn card_wrote(&self, texture: &ID3D12Resource, levels: u32) -> bool {
         match host() {
-            Some(host) => self.card_wrote_on(host.queue(), &host.device, texture, levels),
+            Some(host) => self.card_wrote_on(&host.queue(), &host.device, texture, levels),
             None => false,
         }
     }
@@ -1639,7 +1639,7 @@ void look() {
             claimed: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
-        let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);
+        let changed = tiled.card_wrote_on(&host.queue(), &host.device, &tex, 1 << 0);
         assert!(!changed);
         assert_eq!(tiled.card.load(Ordering::Relaxed), 0, "failed tile allocation must not poison `card`");
         assert_eq!(tiled.first_shown(), None);
@@ -1647,7 +1647,7 @@ void look() {
         // Even if level 0 later becomes allocatable, an upload with `room == false`
         // that does not hold level 0 must not treat level 0 as card-owned.
         tiled.standard[0] = 1;
-        let (changed, waiting) = tiled.uploaded_on(host.queue(), &host.device, &tex, 1 << 1, false);
+        let (changed, waiting) = tiled.uploaded_on(&host.queue(), &host.device, &tex, 1 << 1, false);
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);

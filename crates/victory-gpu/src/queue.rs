@@ -488,6 +488,17 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
+/// The kind of the title's queue at `this` (0 graphics, 2 compute), as the
+/// line holds it (an address; 0: none, `u32::MAX`).
+fn kind_at(this: usize) -> u32 {
+    if this == 0 {
+        return u32::MAX;
+    }
+    // SAFETY: the line holds queues the title made, alive while their
+    // submissions are in it.
+    queue(this as This).kind
+}
+
 pub(crate) extern "system" fn create(
     _: This,
     desc: *const QueueDesc,

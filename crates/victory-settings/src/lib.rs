@@ -61,6 +61,11 @@ pub const BASE: &[(&str, &str)] = &[
     ("VICTORY_BAKE_SOURCES", "1"),
     ("VICTORY_PIPELINE_BURST", "1"),
     ("VICTORY_PIPELINE_GAMEPLAY_SMOOTH", "1"),
+    // The submitting thread hands its lists to a thread that puts them on
+    // the queue, and its helpers run at its priority (2026-11-30: the
+    // driver's calls and the waits for helpers were a fifth of its time).
+    ("VICTORY_SEND_THREAD", "1"),
+    ("VICTORY_HELPER_PRIORITY", "1"),
     ("VICTORY_PANEL", "0"),
 ];
 
