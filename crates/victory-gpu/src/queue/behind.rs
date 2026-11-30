@@ -58,6 +58,11 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// Which of [`STOOD`]'s kinds `ask` is (1 a fence, 2 a value in memory,
+    /// 3 lists being translated; 0 none of these).
+    fn ask_kind(_: &Self::Ask) -> usize {
+        0
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -270,6 +275,9 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let began = Instant::now();
+                    let kind = if state.items.is_empty() { 4 } else { STANDING.load(Relaxed) };
+                    let _stood = Stood(began, kind);
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -336,6 +344,9 @@ impl<W: Work> Lane<W> {
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
+                // What the line stands at now: the oldest head's ask.
+                let kind = heads.first().and_then(|h| h.2.as_ref()).map_or(0, W::ask_kind);
+                STANDING.store(kind, Relaxed);
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
@@ -544,6 +555,14 @@ impl Work for Job {
         }
     }
 
+    fn ask_kind(ask: &Ask) -> usize {
+        match ask {
+            Ask::Wait(..) => 1,
+            Ask::Value(..) => 2,
+            Ask::Lists(..) => 3,
+        }
+    }
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -693,6 +712,25 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+
+/// Microseconds the line's thread stood with nothing free to run, by what
+/// stood first in the line: 0 something else (a present held back), 1 a
+/// fence, 2 a value in memory (a flight's write: the round trip), 3 lists
+/// still being translated, 4 nothing in the line (the title had not
+/// submitted).
+static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`STOOD`]'s kind the line stood at when it last found nothing free.
+static STANDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Adds the time since its start to [`STOOD`] when dropped.
+struct Stood(Instant, usize);
+
+impl Drop for Stood {
+    fn drop(&mut self) {
+        STOOD[self.1.min(4)].fetch_add(self.0.elapsed().as_micros() as u64, Relaxed);
+    }
+}
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -943,6 +981,16 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let t: Vec<f64> = STOOD.iter().map(|t| t.swap(0, Relaxed) as f64 / 1000.0 / frames).collect();
+    tracing::info!(
+        "the line's thread stood per frame with nothing free to run: {:.1} ms with nothing in the line, {:.1} ms at lists \
+         being translated, {:.1} ms at values in memory, {:.1} ms at fences, {:.1} ms else",
+        t[4],
+        t[3],
+        t[2],
+        t[1],
+        t[0]
     );
 }
 

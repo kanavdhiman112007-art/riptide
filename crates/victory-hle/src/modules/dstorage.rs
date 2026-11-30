@@ -321,9 +321,27 @@ struct Files {
     io: Io,
 }
 
+/// How many workers run the requests (`VICTORY_DSTORAGE_WORKERS=<n>`, 1 to
+/// 64; unset: one for each logical processor). A request is mostly a read of
+/// 30-50 KB of a file, then its inflating: at a scene change the title
+/// submits thousands at once (53,000 in ten seconds when the boat run leaves
+/// the house, 2026-11-30), which waited up to 200 ms to start, and the
+/// status entries the title and its queues wait for with them. Reads in
+/// flight are what such a burst is bounded by, not the processor.
+fn workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+    })
+}
+
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
@@ -629,7 +647,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = workers();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

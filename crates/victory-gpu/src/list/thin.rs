@@ -305,6 +305,16 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
+            // With `VICTORY_LIST_PRIORITY=1` the translating threads run
+            // above normal, at the submitting thread's priority: in the heavy
+            // stretches of the boat run the line stood 4-6 ms a frame waiting
+            // for lists still being translated (2026-11-30), while these
+            // threads shared the processor with the title's at normal.
+            if crate::switch::on("VICTORY_LIST_PRIORITY") {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                // SAFETY: our own thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            }
             crate::queue::no_drain_here();
             loop {
                 let recording = {
