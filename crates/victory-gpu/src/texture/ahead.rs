@@ -33,8 +33,36 @@ pub(crate) const LISTED: u8 = 3;
 /// Bytes of title memory on their way at most: past it uploads go into the
 /// lists, as before.
 const MOST: u64 = 96 << 20;
+
+/// [`MOST`], or `VICTORY_UPLOAD_AHEAD_MB=<n>` (16 to 1024): when the world
+/// first comes in, the title makes some 200 MB of textures in a frame or
+/// two, and what does not fit in flight goes into that frame's lists.
+fn most() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_AHEAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(MOST, |mb| mb.clamp(16, 1024) << 20)
+    })
+}
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+
+/// [`BATCH`], its bytes from `VICTORY_UPLOAD_AHEAD_BATCH_MB=<n>` (4 to 256)
+/// and its textures four for each MB.
+fn batch() -> (u64, usize) {
+    static SIZE: OnceLock<(u64, usize)> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_AHEAD_BATCH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(BATCH, |mb| {
+                let mb = mb.clamp(4, 256);
+                (mb << 20, (mb * 4) as usize)
+            })
+    })
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -104,7 +132,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { most() };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
@@ -245,7 +273,7 @@ impl Worker {
                     queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
                 let mut bytes = 0;
-                while bytes < BATCH.0 && jobs.len() < BATCH.1
+                while bytes < batch().0 && jobs.len() < batch().1
                     && let Some(job) = queue.pop_front()
                 {
                     bytes += job.staging.read as u64;

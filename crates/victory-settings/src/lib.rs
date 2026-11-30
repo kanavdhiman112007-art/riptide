@@ -66,6 +66,9 @@ pub const BASE: &[(&str, &str)] = &[
     // driver's calls and the waits for helpers were a fifth of its time).
     ("VICTORY_SEND_THREAD", "1"),
     ("VICTORY_HELPER_PRIORITY", "1"),
+    // The Series S frame is 1080p; the screen stretches it. Sharpened (CAS)
+    // as it is composed under the interface.
+    ("VICTORY_PRESENT_SHARPEN", "0.5"),
     ("VICTORY_PANEL", "0"),
 ];
 

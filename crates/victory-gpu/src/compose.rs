@@ -1,4 +1,4 @@
-﻿//! Two presented planes as one image: the console's display puts the second
+//! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! Grand Theft Auto VI presents so on Series S.
 
@@ -32,13 +32,66 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// AMD FidelityFX CAS (contrast adaptive sharpening, MIT; its filter
+// without scaling): each pixel against its eight neighbours, sharpened
+// less where the neighbourhood is already contrasted.
+float3 sharpened(float2 uv) {
+    uint w, h;
+    scene.GetDimensions(w, h);
+    int2 top = int2(w, h) - 1;
+    int2 p = clamp(int2(uv * float2(w, h)), 0, top);
+    float3 a = scene.Load(int3(clamp(p + int2(-1, -1), 0, top), 0)).rgb;
+    float3 b = scene.Load(int3(clamp(p + int2(0, -1), 0, top), 0)).rgb;
+    float3 c = scene.Load(int3(clamp(p + int2(1, -1), 0, top), 0)).rgb;
+    float3 d = scene.Load(int3(clamp(p + int2(-1, 0), 0, top), 0)).rgb;
+    float3 e = scene.Load(int3(p, 0)).rgb;
+    float3 f = scene.Load(int3(clamp(p + int2(1, 0), 0, top), 0)).rgb;
+    float3 g = scene.Load(int3(clamp(p + int2(-1, 1), 0, top), 0)).rgb;
+    float3 i = scene.Load(int3(clamp(p + int2(1, 1), 0, top), 0)).rgb;
+    float3 hh = scene.Load(int3(clamp(p + int2(0, 1), 0, top), 0)).rgb;
+    float3 mn = min(min(min(d, e), min(f, b)), hh);
+    mn += min(mn, min(min(a, c), min(g, i)));
+    float3 mx = max(max(max(d, e), max(f, b)), hh);
+    mx += max(mx, max(max(a, c), max(g, i)));
+    float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1.0 / 65536.0)));
+    float3 wgt = -amp / (8.0 - 3.0 * SHARP);
+    float3 window = (b + d) + (f + hh);
+    return saturate((window * wgt + e) / (4.0 * wgt + 1.0));
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
+#if SHARP_ON
+    float4 s = float4(sharpened(v.uv), 1);
+#else
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+#endif
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// How much the scene is sharpened as it is composed under the interface
+/// (`VICTORY_PRESENT_SHARPEN=<0 to 1>`; unset or 0: not, as before; read
+/// here, once). On the Series S profile the title's frame is 1920 x 1080 and
+/// the screen's larger one stretches it, which softens every texture; CAS
+/// before the stretch gives back their edges at the cost of a few
+/// microseconds of the card's time.
+fn sharpen() -> f32 {
+    static AMOUNT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *AMOUNT.get_or_init(|| {
+        std::env::var("VICTORY_PRESENT_SHARPEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 1.0))
+    })
+}
+
+/// The shader's source with the sharpening chosen ([`sharpen`]).
+fn source() -> String {
+    let amount = sharpen();
+    format!("#define SHARP_ON {}\nstatic const float SHARP = {amount:.3};\n{SOURCE}", u8::from(amount > 0.0))
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -53,12 +106,13 @@ unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
+    let source = source();
     // SAFETY: the source and names live through the call; the out pointer is
     // ours.
     unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,
