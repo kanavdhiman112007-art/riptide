@@ -2252,6 +2252,16 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 512 << 20;
+
+/// [`SPARE_MOST`], or `VICTORY_SPARE_MB=<n>` (0 to 4096): the chunks are the
+/// PC's memory, and on a 32 GiB PC the boat run's streaming stretch left
+/// 400-550 MiB of it free while 300-380 MiB of spare chunks waited
+/// (2026-11-30). It bounds [`SPARE_KEPT`] and [`SPARE_PRESSURED`] too.
+fn spare_most() -> u64 {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    MB.get_or_init(|| std::env::var("VICTORY_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.min(4096) << 20))
+        .unwrap_or(SPARE_MOST)
+}
 /// Working-set floor kept under soft host-memory pressure so thin recording
 /// workers never thrash `CreateCommittedResource` + `MakeResident`.
 const SPARE_PRESSURED: u64 = 384 << 20;
@@ -2345,6 +2355,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 } else {
                     SPARE_MOST
                 };
+                // `VICTORY_SPARE_MB` caps all three.
+                let limit = limit.min(spare_most());
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)

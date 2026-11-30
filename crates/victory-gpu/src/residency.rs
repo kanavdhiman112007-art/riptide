@@ -139,6 +139,24 @@ pub(crate) fn refresh() {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
+    // Every ten seconds: what of the PC's memory is ours, beside what is free
+    // (on a 32 GiB PC the boat run's streaming stretch left 55-490 MiB free
+    // while the commit headroom stayed in gigabytes, 2026-11-30).
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let last = SAID.load(Ordering::Relaxed);
+    if now >= last + 10_000 && SAID.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            "host memory: {} MiB free of the PC's, {} MiB of commit left; ours: buffer mirrors {} MiB, texture staging {} MiB, \
+             spare upload chunks {} MiB, textures the title filled {} MiB",
+            physical >> 20,
+            commit >> 20,
+            crate::shadow::live_span_bytes() >> 20,
+            crate::texture::live_staging_bytes() >> 20,
+            crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
+            crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20
+        );
+    }
 }
 
 pub(crate) fn headroom() -> Option<u64> {
