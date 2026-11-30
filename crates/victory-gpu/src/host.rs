@@ -284,6 +284,26 @@ fn hitch_ms() -> Option<f32> {
     })
 }
 
+/// Every real present's gap, one line each (`VICTORY_FRAME_LOG=<file>`;
+/// unset: none): the time it ended (milliseconds since 1970) and the gap in
+/// milliseconds, for frame-time percentiles over a whole run (the 1% and 10%
+/// lows), which the five-second lines cannot give. Written through a buffer,
+/// flushed with each five-second line.
+fn frame_log() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
+    static LOG: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_FRAME_LOG").filter(|p| !p.is_empty())?;
+        match std::fs::File::create(&path) {
+            Ok(file) => Some(Mutex::new(std::io::BufWriter::new(file))),
+            Err(e) => {
+                tracing::warn!(error = %e, "no frame log (VICTORY_FRAME_LOG)");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
 fn say_long_frame(long: Option<f32>) {
     if let Some(ms) = long {
         tracing::info!("long frame: {ms:.0} ms since the last real present (frame {})", crate::frame::current());
@@ -305,6 +325,11 @@ fn present_pacing() {
         if hitch_ms().is_some_and(|limit| ms >= limit) {
             long = Some(ms);
         }
+        if let Some(log) = frame_log() {
+            use std::io::Write;
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+            let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{at} {ms:.2}");
+        }
     }
     g.0 = Some(now);
     let since = *g.2.get_or_insert(now);
@@ -317,6 +342,10 @@ fn present_pacing() {
     g.2 = Some(now);
     drop(g);
     say_long_frame(long);
+    if let Some(log) = frame_log() {
+        use std::io::Write;
+        let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
+    }
     gaps.sort_by(f32::total_cmp);
     let n = gaps.len();
     let mean = gaps.iter().sum::<f32>() / n as f32;
