@@ -266,6 +266,27 @@ fn card_not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident_card() { not_resident() } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// The gap between real presents from which each one is said on its own
+/// line, with the moment it ended (`VICTORY_HITCH_MS=<ms>`; unset: none).
+/// The every-five-seconds pacing line gives only the longest of a window;
+/// these lines show when holds happen, to set them beside what else the log
+/// says at that moment (the meter's lines, budget changes, compiles).
+fn hitch_ms() -> Option<f32> {
+    static MS: OnceLock<Option<f32>> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_HITCH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|ms| *ms > 0.0)
+    })
+}
+
+fn say_long_frame(long: Option<f32>) {
+    if let Some(ms) = long {
+        tracing::info!("long frame: {ms:.0} ms since the last real present (frame {})", crate::frame::current());
+    }
+}
+
 /// How evenly real frames reach the screen, said every five seconds: the
 /// gaps between the host's presents (median, 95th percentile, longest) and
 /// their spread. Frame generation inserts frames between real ones, so its
@@ -274,18 +295,25 @@ fn present_pacing() {
     static GAPS: Mutex<(Option<std::time::Instant>, Vec<f32>, Option<std::time::Instant>)> = Mutex::new((None, Vec::new(), None));
     let now = std::time::Instant::now();
     let mut g = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut long = None;
     if let Some(last) = g.0 {
         let ms = (now - last).as_secs_f32() * 1000.0;
         g.1.push(ms);
+        if hitch_ms().is_some_and(|limit| ms >= limit) {
+            long = Some(ms);
+        }
     }
     g.0 = Some(now);
     let since = *g.2.get_or_insert(now);
     if now - since < std::time::Duration::from_secs(5) || g.1.len() < 10 {
+        drop(g);
+        say_long_frame(long);
         return;
     }
     let mut gaps = std::mem::take(&mut g.1);
     g.2 = Some(now);
     drop(g);
+    say_long_frame(long);
     gaps.sort_by(f32::total_cmp);
     let n = gaps.len();
     let mean = gaps.iter().sum::<f32>() / n as f32;
